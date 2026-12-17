@@ -25,6 +25,13 @@ set(R2_DEFS _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 string(REPLACE "/Ob1" "/Ob2" CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO}")
 string(REPLACE "/Ob1" "/Ob2" CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO}")
 
+# Dreamcast (KallistiOS): a native engine of its own (docs/dreamcast-port-plan.md);
+# nothing of the PC build below is used.
+if(DREAMCAST)
+    add_subdirectory(src/platform/dreamcast)
+    return()
+endif()
+
 # --- Aurora (renderer, window, input): extern/aurora, MIT ---------------------------------
 # The game's own SDK code runs recompiled, so only Aurora's renderer and platform layer are
 # used: no DVD (we read the disc), no THP, no memory card (EXI is ours).
