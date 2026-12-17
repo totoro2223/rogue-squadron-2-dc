@@ -24,11 +24,19 @@ struct Script {
     const Rule* ended_by;  // the rule that said so, for the log
     uint16_t wake[64];  // ids of objects the rules started; the game empties it
     int wakes;
+    // What the level's objects are doing, which the game answers (null: nothing is known).
+    bool (*where)(uint16_t id, float at[3]);  // false when it has no place
+    int (*health)(uint16_t id);               // -1 not there (yet), 0 destroyed, else 1..100 per cent
 
     void reset();
     bool add(uint32_t owner, const uint8_t* code, size_t size);
     void update(float dt);        // timers, then the global rules
     void event(uint32_t owner);   // that object was destroyed
+    int live() const {  // rules still waiting to run
+        int n = 0;
+        for (int i = 0; i < count; i++) n += rules[i].active;
+        return n;
+    }
     void set_bit(int bit) { bits[bit >> 5 & 3] |= 1u << (bit & 31); }
     bool bit(int b) const { return bits[b >> 5 & 3] >> (b & 31) & 1; }
 

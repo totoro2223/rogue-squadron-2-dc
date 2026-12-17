@@ -15,7 +15,9 @@ $env:PYTHONDONTWRITEBYTECODE = '1'
 if (-not $Levels) {
     Invoke-Tool python "$PSScriptRoot\pack.py" $Data "$root\$Build\disc\ships"
     Invoke-Tool python "$PSScriptRoot\effects.py" $Data "$root\$Build\disc"
+    Invoke-Tool python "$PSScriptRoot\frontend.py" $Data "$root\$Build\disc\ships"
 }
+Invoke-Tool python "$PSScriptRoot\ui_assets.py" $Data "$root\$Build\disc"
 # every level (or those asked for)
 Invoke-Tool python "$PSScriptRoot\world.py" $Data "$root\$Build\disc\lvl" @($Levels -split ' ' | Where-Object { $_ })
 Remove-Item -ErrorAction SilentlyContinue "$root\$Build\disc\terrain.r2t", "$root\$Build\disc\pick.txt"

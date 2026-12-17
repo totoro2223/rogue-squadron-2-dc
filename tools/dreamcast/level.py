@@ -153,7 +153,7 @@ def texture(width, height, data, offset):
     while max(width, height) > MAX_SIDE and min(width, height) > 8:
         image = halve(image, width, height)
         width, height = width // 2, height // 2
-    return struct.pack("<2H", width, height) + pack.rgb565(image)
+    return pack.texel_data(width, height, image)
 
 
 def rules(data, at, end):

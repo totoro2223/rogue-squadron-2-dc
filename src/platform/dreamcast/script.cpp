@@ -1,9 +1,12 @@
 // Opcodes read from the game's interpreter (7FC94808 in the PAL executable).
-// Implemented: and/or, timers, counters, event bits, repeat and mission end. Left out:
-// distance and player-state conditions (never true here), and the actions that
-// drive voices, cameras, splines and formations.
+// Implemented: and/or, timers, counters, event bits, repeat and mission end, distance
+// between two objects (0b), flight destroyed (0d) and what is left of an object (0f).
+// Left out: the other conditions (never true here) and the actions that drive voices,
+// cameras, splines and formations.
 #include "script.h"
 
+#include <math.h>
+#include <math.h>
 #include <string.h>
 
 static uint32_t be32(const uint8_t* p) {
@@ -42,9 +45,29 @@ bool Script::holds(const uint8_t* at) const {
     const uint32_t value = at[1] > 1 ? be32(at + 4) : 0;
     switch (at[0]) {
         case 0x11: return (expired >> (hi & 63) & 1) == (uint64_t)(lo != 0);
-        case 0x14: return bit(hi & 127) == (lo != 0);
+        case 0x14: return (hi & 128 && bit(hi & 127)) == (lo != 0);  // a read without the 0x80 mark is always 0
         case 0x13: return compare(vars[hi], lo, (int32_t)value);
         case 0x12: return compare(vars[hi & 127], lo, vars[value >> 24 & 127]);
+        case 0x0b: {  // two objects within a distance (byte 10 set) or farther apart (clear)
+            float a[3], b[3], limit;
+            memcpy(&limit, &value, 4);
+            bool near = where && where(hi << 8 | lo, a) && where(at[8] << 8 | at[9], b);
+            if (near) {
+                const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+                near = x * x + y * y + z * z <= limit * limit;
+            }
+            return near == (at[10] != 0);
+        }
+        case 0x0d: {  // a flight is destroyed (mode 0) or still flying (mode 1); false if it is not there
+            const int h = health ? health(hi << 8 | lo) : -1;
+            return h >= 0 && (h == 0) == !(value >> 24);
+        }
+        case 0x0f: {  // what is left of an object: mode 0 at least the percentage, mode 1 less than it
+            if (!health) return false;
+            const int h = health(hi << 8 | lo), from = value >> 16 & 255;
+            if (h < 0) return !(value >> 24);  // not there yet: nothing destroyed
+            return value >> 24 ? h < from : h >= from;
+        }
     }
     return false;
 }

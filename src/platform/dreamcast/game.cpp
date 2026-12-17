@@ -7,9 +7,12 @@
 #include "script.h"
 #include "spline.h"
 #include "terrain.h"
+#include "ui.h"
 
+#include <arch/arch.h>
 #include <arch/timer.h>
 #include <malloc.h>
+#include <unistd.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +32,7 @@ enum { TILES = 32, M_TURRET = 2 * TILES, M_TOWER, M_SHIP, M_TIE, M_BARRIER, M_PO
        M_XWING_MID, M_XWING_FAR, M_YWING, M_YWING_FAR, M_FALCON, M_VADER, MISSION_MODELS };
 #define MAX_MODELS 160
 #define WORLD_SHIP (2 * TILES)  // the player's craft in a world.py file
+#define WORLD_SKY (WORLD_SHIP + 1)  // its sky dome, sized to the far plane (may be empty)
 enum { START, TURRET, TOWER, BARRIER, PORT, FLIGHT, RESTART, GROUP, PACE, LEAVE, TIE, CRAFT, TARGET, SHOOTER };
 enum { XWING, YWING, FALCON, VADER, ESCORT };  // craft of a GROUP, as in level.py
 #define UNIT_OF 0x10000u  // as in level.py
@@ -61,6 +65,7 @@ struct Thing {
     int craft;  // of a CRAFT
     int model;  // of a world.py level: its near model, the next one is the far one
     int id;     // of a world.py level: the number the rules call it by
+    int full;   // of a flight or a target: what it began with, for what is left of it
 };
 
 struct Bolt {
@@ -116,6 +121,13 @@ static const char* level_path;
 static float low_x, high_x, low_z, high_z, ceiling, far_z;
 static int goal, kills, ship_model;
 static bool by_script;  // a world.py level whose own rules say when it is won
+static int16_t slot[4096];  // the object each number the rules use belongs to, or -1
+struct Spot {  // a place the rules measure from
+    uint32_t id;
+    float x, y, z;
+};
+static const Spot* spots;
+static int spot_count, player_id;
 
 static int phase;
 static Script script;
@@ -126,10 +138,13 @@ static int ending;  // 0 flying, 1 phase won, -1 shot down, 2 mission won
 
 static float cam_x, cam_y, cam_z, cam_sy, cam_cy, cam_sp, cam_cp;
 static unsigned triangles;
+static uint64_t profile[5];  // us in the last second: update, script, ground, scene, hud
 
-static pvr_poly_hdr_t flat_hdr, hud_hdr, text_hdr;
-static pvr_ptr_t text_texture;
-static char text_shown[2][48];
+static pvr_poly_hdr_t flat_hdr, hud_hdr;
+static char banner_text[64];
+static bool debug_on = true;  // the meter over the game, as in the Carmageddon port; L+R+B toggles it
+static uint64_t waited_us;    // time the main loop spent waiting for the PVR, for the CPU load
+static unsigned shot_fps, shot_cpu;
 
 // ---------------------------------------------------------------- loading
 
@@ -157,15 +172,19 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
         return false;
 
     uint16_t sizes[128][2];
+    bool vq[128];  // the width carries 0x8000 when the texture is VQ: codebook (2 KB) and one byte per 2x2 texels
     for (uint32_t i = 0; i < head.textures; i++) {
         if (end - p < 4) return false;
         memcpy(sizes[i], p, 4);
         p += 4;
-        size_t bytes = sizes[i][0] * sizes[i][1] * 2;
+        vq[i] = sizes[i][0] & 0x8000;
+        sizes[i][0] &= 0x7FFF;
+        size_t bytes = vq[i] ? 2048 + sizes[i][0] * sizes[i][1] / 4 : sizes[i][0] * sizes[i][1] * 2;
         if (!bytes || bytes > (size_t)(end - p)) return false;
         pvr_ptr_t texture = pvr_mem_malloc(bytes);
         if (!texture) return false;
-        pvr_txr_load_ex(p, texture, sizes[i][0], sizes[i][1], PVR_TXRLOAD_16BPP);
+        if (vq[i]) pvr_txr_load(p, texture, bytes);
+        else pvr_txr_load_ex(p, texture, sizes[i][0], sizes[i][1], PVR_TXRLOAD_16BPP);
         textures[texture_count++] = texture;
         p += bytes;
     }
@@ -189,7 +208,8 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
             if (batch.texture < 0)
                 pvr_poly_cxt_col(&cxt, PVR_LIST_OP_POLY);
             else
-                pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_TWIDDLED,
+                pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY,
+                                 PVR_TXRFMT_RGB565 | PVR_TXRFMT_TWIDDLED | (vq[batch.texture] ? PVR_TXRFMT_VQ_ENABLE : 0),
                                  sizes[batch.texture][0], sizes[batch.texture][1],
                                  textures[batch.texture], PVR_FILTER_BILINEAR);
             cxt.gen.culling = PVR_CULLING_NONE;
@@ -218,6 +238,9 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
     py = 120;
     kills = goal = 0;
     pyaw = 0;
+    memset(slot, -1, sizeof(slot));
+    spot_count = 0;
+    player_id = -1;
     for (uint32_t i = 0; i < head.things; i++, p += 20) {
         struct { uint32_t kind; float x, y, z, yaw; } in;
         memcpy(&in, p, 20);
@@ -235,6 +258,7 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
         if (t.kind == TOWER) t.hp = 14;
         if (t.kind == TARGET) t.hp = 4;
         if (t.kind == FLIGHT || t.kind == GROUP) t.hp = asleep ? -ships : ships;
+        t.full = abs(t.hp);
         if (t.kind >= GROUP && t.kind <= LEAVE) t.craft = (int)in.yaw, t.yaw = in.yaw;  // not an angle there
         if (t.kind == TARGET || t.kind == SHOOTER) goal++;
         if (t.kind == FLIGHT && !asleep) goal += ships;
@@ -244,8 +268,20 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
     if (world) {
         const size_t bytes = (2 * head.things + 3) & ~3u;
         if ((size_t)(end - p) < bytes) return false;
-        for (uint32_t i = 0; i < head.things; i++) memcpy(&things[i].id, p + 2 * i, 2);
+        for (uint32_t i = 0; i < head.things; i++) {
+            memcpy(&things[i].id, p + 2 * i, 2);
+            if (things[i].id < 4096 && slot[things[i].id] < 0) slot[things[i].id] = (int16_t)i;
+            if (things[i].kind == START) player_id = things[i].id;
+        }
         p += bytes;
+        uint32_t places;
+        if (end - p < 4) return false;
+        memcpy(&places, p, 4);
+        p += 4;
+        if (places > (size_t)(end - p) / sizeof(Spot)) return false;
+        spots = (const Spot*)p;
+        spot_count = places;
+        p += places * sizeof(Spot);
     }
     uint32_t rules;
     if (end - p < 4) return false;
@@ -296,8 +332,9 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
             if (things[j].kind == FLIGHT && things[j].path == path && fabsf(things[j].x - f.x) < 50) from += 0.2f;
         for (int k = 0; k < abs(f.hp) && thing_count < MAX_THINGS; k++) {
             Thing& t = things[thing_count++];
-            t = {TIE, f.hp < 0 ? -2 : 2, f.x + (k & 1) * 30, f.y + (k >> 1) * 20, f.z + k * 15, f.yaw, 0, 1, i, path};
-            if (f.kind == GROUP) t.kind = CRAFT, t.craft = f.craft, t.flight = -1;
+            const int strong = f.kind == GROUP && f.craft < VADER ? 6 : 2;  // an ally takes some hits
+            t = {TIE, f.hp < 0 ? -strong : strong, f.x + (k & 1) * 30, f.y + (k >> 1) * 20, f.z + k * 15, f.yaw, 0, 1, i, path};
+            if (f.kind == GROUP) t.kind = CRAFT, t.craft = f.craft;
             t.model = f.model;
             if (path < 0) continue;
             // on a path they keep close: the trench is narrow
@@ -376,6 +413,36 @@ void game_free(void) {
 
 static void banner(const char* line, float seconds);
 
+// What the rules ask about an object: where it is and how much is left of it.
+static bool where_is(uint16_t id, float at[3]) {
+    if (id == player_id) return at[0] = px, at[1] = py, at[2] = pz, true;
+    if (id < 4096 && slot[id] >= 0) {
+        const Thing& t = things[slot[id]];
+        return at[0] = t.x, at[1] = t.y, at[2] = t.z, true;
+    }
+    for (int i = 0; i < spot_count; i++)  // few, and sorted: a plain scan does
+        if (spots[i].id == id) return at[0] = spots[i].x, at[1] = spots[i].y, at[2] = spots[i].z, true;
+    return false;
+}
+
+static int health_of(uint16_t id) {
+    if (id == player_id) return health <= 0 ? 0 : health < 1 ? 1 : (int)health;
+    if (id >= 4096 || slot[id] < 0) return -1;
+    const Thing& t = things[slot[id]];
+    if (t.hp < 0) return -1;
+    if (t.hp == 0) return 0;
+    const int percent = t.full > 0 ? t.hp * 100 / t.full : 100;
+    return percent < 1 ? 1 : percent;
+}
+
+// A flight is where its fighters are: the last one that still flies.
+static void follow_flights(void) {
+    for (int i = 0; i < thing_count; i++) {
+        const Thing& t = things[i];
+        if (t.flight >= 0 && t.hp > 0) things[t.flight].x = t.x, things[t.flight].y = t.y, things[t.flight].z = t.z;
+    }
+}
+
 // The flights that the rules have started since last time come in.
 static void start_flights(void) {
     for (int n = 0; n < script.wakes; n++)
@@ -393,10 +460,10 @@ static void start_flights(void) {
 static bool load_phase(int number) {
     static const char* paths[3] = {"/cd/phase01.r2l", "/cd/phase02.r2l", "/cd/phase03.r2l"};
     static const TerrainLook looks[] = {
-        {0xDEB276, 0xCCB899, 0x5A82B8},  // desert
-        {0xE8EEF4, 0xC8D4E0, 0x7890B0},  // snow
-        {0x5C7840, 0x90A8A0, 0x5078A8},  // forest
-        {0x706860, 0x585060, 0x181828},  // rock under a dark sky
+        {0xDEB276, 0xCCB899, 0x5A82B8, 0},  // desert
+        {0xE8EEF4, 0xC8D4E0, 0x7890B0, 1},  // snow
+        {0x5C7840, 0x90A8A0, 0x5078A8, 2},  // forest
+        {0x706860, 0x585060, 0x181828, 3},  // rock under a dark sky
     };
     const char* path = world ? level_path : paths[number];
     const char* name = strrchr(path, '/') + 1;  // "lNN_PP.r2l"
@@ -404,6 +471,8 @@ static bool load_phase(int number) {
                                     : !strncmp(name, "l06", 3) || !strncmp(name, "l17", 3) ? 2 : 3];
     game_free();
     script.reset();
+    script.where = world ? where_is : nullptr;  // the first mission's rules never asked
+    script.health = world ? health_of : nullptr;
     file_t f = fs_open(path, O_RDONLY);
     if (f < 0) return false;
     size_t size = fs_total(f);
@@ -423,6 +492,7 @@ static bool load_phase(int number) {
     cooldown = torpedo_life = 0;
     memset(bolts, 0, sizeof(bolts));
     memset(blasts, 0, sizeof(blasts));
+    follow_flights();
     script.update(0);  // the level's own setup rules
     start_flights();
     static const char* orders[3] = {"DESTRUYE LAS TORRES DEFLECTORAS", "DERRIBA LAS ESCUADRILLAS",
@@ -444,18 +514,8 @@ static bool load_phase(int number) {
 
 // ---------------------------------------------------------------- drawing
 
-static void text(int line, const char* words) {
-    if (!strcmp(text_shown[line], words)) return;
-    snprintf(text_shown[line], sizeof(text_shown[0]), "%s", words);
-    static uint16_t pixels[512 * 32] __attribute__((aligned(32)));
-    memset(pixels, 0, sizeof(pixels));
-    bfont_draw_str_ex(pixels, 512, 0xFFFF, 0, 16, false, text_shown[line]);
-    pvr_wait_render_done();
-    pvr_txr_load(pixels, (uint8_t*)text_texture + line * sizeof(pixels), sizeof(pixels));
-}
-
 static void banner(const char* line, float seconds) {
-    text(0, line);
+    snprintf(banner_text, sizeof(banner_text), "%s", line);
     banner_time = seconds;
 }
 
@@ -560,7 +620,7 @@ static void draw(int id, float x, float y, float z, float yaw, float pitch, floa
 // A model of a world.py level: the far one past a distance that grows with its
 // size, nothing past `reach`. d is the distance squared.
 static void draw_far(int id, float x, float y, float z, float yaw, float pitch, float d, float reach) {
-    const float radius = models[id].radius, close = fmaxf(radius * 6, 120.0f);
+    const float radius = models[id].radius, close = fmaxf(radius * 20, 400.0f);
     reach = fminf(fmaxf(radius * 40, 700.0f), reach);
     if (d < reach * reach) draw(d < close * close ? id : id + 1, x, y, z, yaw, pitch, 0);
 }
@@ -685,6 +745,18 @@ static bool fly(Thing& t, float velocity, float dt) {
 }
 
 static bool ally(const Thing& t) { return t.kind == CRAFT && t.craft < VADER; }
+
+// The ally closest to an enemy, if it is near enough to be shot at.
+static const Thing* near_ally(const Thing& from, float range) {
+    const Thing* best = nullptr;
+    for (int i = 0; i < thing_count; i++) {
+        const Thing& a = things[i];
+        if (!ally(a) || a.hp <= 0 || !a.moving) continue;
+        const float dx = a.x - from.x, dy = a.y - from.y, dz = a.z - from.z, d = dx * dx + dy * dy + dz * dz;
+        if (d < range * range) range = sqrtf(d), best = &a;
+    }
+    return best;
+}
 
 static void hurt(float amount) {
     if (demo || ending) return;
@@ -863,6 +935,8 @@ static void update(const cont_state_t* pad, uint32_t pressed, float dt) {
             if (d < 400 && fabsf(wrap(atan2f(dx, dz) - t.yaw)) < 0.5f && rand() % 100 < 2 && !ending) {
                 shoot(t.x, t.y, t.z, px, py, pz, 260, false);
                 sound(SND_ENEMY, heard(t.x, t.y, t.z));
+            } else if (world && rand() % 100 < 2) {
+                if (const Thing* a = near_ally(t, 300)) shoot(t.x, t.y, t.z, a->x, a->y, a->z, 260, false);
             }
             if (d < 70 && flyby_wait <= 0) sound(SND_FLYBY), flyby_wait = 1.5f;
         } else if (t.kind == CRAFT) {
@@ -919,6 +993,8 @@ static void update(const cont_state_t* pad, uint32_t pressed, float dt) {
             if (!breaking && d < 400 && fabsf(wrap(aim - t.yaw)) < 0.15f && rand() % 100 < 4 && !ending) {
                 shoot(t.x, t.y, t.z, px, py, pz, 260, false);
                 sound(SND_ENEMY, heard(t.x, t.y, t.z));
+            } else if (world && !breaking && rand() % 100 < 2) {
+                if (const Thing* a = near_ally(t, 300)) shoot(t.x, t.y, t.z, a->x, a->y, a->z, 260, false);
             }
             if (d < 70 && flyby_wait <= 0) sound(SND_FLYBY), flyby_wait = 1.5f;
         }
@@ -944,6 +1020,22 @@ static void update(const cont_state_t* pad, uint32_t pressed, float dt) {
             if (near(px, py, pz, 6)) {
                 b.life = 0;
                 hurt(6);
+                continue;
+            }
+            for (int i = 0; i < thing_count; i++) {  // or an ally
+                Thing& a = things[i];
+                if (a.kind != CRAFT || !ally(a) || a.hp <= 0 || !near(a.x, a.y, a.z, bulk(a))) continue;
+                b.life = 0;
+                explode(b.x, b.y, b.z, 3, 0.4f);
+                if (--a.hp == 0) {
+                    explode(a.x, a.y, a.z, fmaxf(bulk(a) * 1.3f, 13.0f), 1.2f);
+                    sound(SND_EXPLOSION, 0.35f + 0.65f * fmaxf(heard(a.x, a.y, a.z), 0));
+                    if (a.flight >= 0) {
+                        script.event(UNIT_OF + a.flight);
+                        if (--things[a.flight].hp == 0) script.event(a.flight);
+                    }
+                }
+                break;
             }
             continue;
         }
@@ -1012,7 +1104,10 @@ static void update(const cont_state_t* pad, uint32_t pressed, float dt) {
     flyby_wait -= dt;
     for (Blast& b : blasts)
         if (b.age < b.life) b.age += dt;
+    follow_flights();
+    const uint64_t s0 = timer_us_gettime64();
     script.update(dt);
+    profile[1] += timer_us_gettime64() - s0;
     start_flights();
     if (world && !by_script && !ending && goal && kills >= goal) {
         ending = 2;
@@ -1054,19 +1149,151 @@ static void draw_blasts(void) {
 
 // ---------------------------------------------------------------- frame
 
+// The enemies, allies and the objective around the ship, seen from above with the nose up.
+static void radar(float x0, float y0, float range) {
+    const float cx = x0 + 92, cy = y0 + 42, rx = 62, ry = 40;  // the game's ring is an ellipse: a disc seen at a slant
+    ui_box(cx - rx - 8, cy - ry - 6, cx + rx + 8, cy + ry + 10, 0x60000000);  // the game's panel is a map of some level
+    ui_sprite(SP_RADAR_ARC, x0, y0, 184, 104, 0xFFFFFFFF);
+    const float sy = sinf(pyaw), cy_ = cosf(pyaw), k = 1 / range;
+    const Thing* goal_thing = objective();
+    for (int i = 0; i < thing_count; i++) {
+        const Thing& t = things[i];
+        if (t.hp <= 0 || t.kind == START || t.kind == FLIGHT || t.kind == GROUP || t.kind == PACE
+                || t.kind == LEAVE || t.kind == RESTART || t.kind == BARRIER)
+            continue;
+        const float dx = t.x - px, dz = t.z - pz;
+        float r = (dz * sy - dx * cy_) * k, a = (dx * sy + dz * cy_) * k;
+        const float d = sqrtf(r * r + a * a);
+        if (d > 1) r /= d, a /= d;  // beyond the range: on the ring
+        uint32_t color = 0xFFFF4030;
+        float size = 1.5f;
+        if (ally(t)) color = 0xFF40A0FF;
+        else if (t.kind == TURRET || t.kind == TOWER || t.kind == TARGET || t.kind == SHOOTER || t.kind == PORT)
+            color = 0xFFC08030, size = 2;
+        if (&t == goal_thing) color = 0xFFFFE040, size = 3;
+        ui_box(cx + r * rx - size, cy - a * ry - size, cx + r * rx + size, cy - a * ry + size, color);
+    }
+}
+
+static void bar(float x, float y, float w, float h, float fraction, uint32_t color) {
+    fraction = fminf(fmaxf(fraction, 0), 1);
+    ui_box(x - 2, y - 2, x + w + 2, y + h + 2, 0xB0102028);
+    ui_box(x, y, x + w * fraction, y + h, color);
+}
+
+static void hud_panels(void) {
+    const bool art = ui_have_art();
+    if (art) {
+        // shields in the ring of the game, speed and height beside it
+        const uint32_t tint = health > 35 ? 0xFFFFFFFF : 0xFFFF6050;
+        ui_sprite(SP_RING, 20, 388, 72, 72, tint);
+        const int shield = (int)health;
+        ui_digits(56 - ui_digits_width(22, shield, 1) / 2, 412, 22, 0xFFFFFFFF, shield, 1);
+        ui_digits(104, 404, 26, 0xFFE0F0FF, (int)speed, 1);
+        ui_game_text(104 + ui_digits_width(26, (int)speed, 1) + 6, 410, 0xFFB0C8E0, 0.6f, "VEL");
+        ui_digits(104, 436, 18, 0xFFC8F4C8, (int)(py - ground(px, pz)), 1);
+        ui_game_text(104 + ui_digits_width(18, (int)(py - ground(px, pz)), 1) + 6, 436, 0xFFA0C0A0, 0.6f, "ALT");
+    } else {
+        ui_game_text(30, 28, 0xFFB0E0FF, 0.6f, "ESCUDOS %d%%", (int)health);
+        bar(30, 46, 180, 10, health / 100, health > 35 ? 0xFF40C0FF : 0xFFFF4030);
+        ui_game_text(30, 404, 0xFFB0E0FF, 0.6f, "VEL %d  ALT %d", (int)speed, (int)(py - ground(px, pz)));
+        bar(30, 424, 180, 8, (speed - 45) / 125, 0xFF80E080);
+    }
+    // what is left to do, top centre
+    char goal_line[48] = "";
+    if (world && by_script) snprintf(goal_line, sizeof(goal_line), "CUMPLE LOS OBJETIVOS");
+    else if (world) snprintf(goal_line, sizeof(goal_line), "ENEMIGOS %d / %d", kills < goal ? kills : goal, goal);
+    else if (phase == 0) snprintf(goal_line, sizeof(goal_line), "TORRES %d", (int)(script.vars[13] - script.vars[11]));
+    else if (phase == 1) snprintf(goal_line, sizeof(goal_line), "CAZAS %d", (int)(6 - script.vars[23]));
+    else snprintf(goal_line, sizeof(goal_line), "TORPEDO %s", torpedo_life > 0 ? "EN VUELO" : "LISTO (X)");
+    ui_game_text(320 - ui_game_width(0.7f, goal_line) / 2, 26, 0xFFFFD060, 0.7f, "%s", goal_line);
+    int friends = 0, foes = 0;
+    for (int i = 0; i < thing_count; i++) {
+        const Thing& t = things[i];
+        friends += t.hp > 0 && ally(t);
+        foes += t.hp > 0 && (t.kind == TIE || t.kind == TARGET || t.kind == SHOOTER);
+    }
+    if (art) {
+        ui_game_text(30, 22, 0xFF60B0FF, 0.6f, "ALIADOS");
+        ui_digits(30, 40, 28, 0xFF60B0FF, friends, 1);
+        ui_game_text(640 - 30 - ui_game_width(0.6f, "ENEMIGOS"), 22, 0xFFFF8070, 0.6f, "ENEMIGOS");
+        ui_digits(640 - 30 - ui_digits_width(28, foes, 1), 40, 28, 0xFFFF8070, foes, 1);
+        radar(446, 366, world ? 1600.0f : 1200.0f);
+    } else {
+        if (friends) ui_game_text(30, 66, 0xFF60B0FF, 0.6f, "ALIADOS %d", friends);
+        ui_game_text(520, 28, 0xFFFF8070, 0.6f, "ENEMIGOS %d", foes);
+    }
+}
+
+// What a developer wants to see while it runs: the Carmageddon port's meter, for this game.
+static void debug_overlay(void) {
+    static uint64_t window, update_us, script_us, ground_us, scene_us, hud_us;
+    static unsigned frames, shown_ram, shown_vram, shown_ms[5];
+    static char rows[8][40];
+    static uint64_t text_at;
+    const uint64_t now = timer_us_gettime64();
+    if (!window) window = now;
+    frames++;
+    if (now - window >= 1000000) {
+        const uint64_t elapsed = now - window;
+        shot_fps = (unsigned)((frames * 1000000ull + elapsed / 2) / elapsed);
+        shot_cpu = waited_us < elapsed ? (unsigned)((elapsed - waited_us) * 100 / elapsed) : 0;
+        shown_ms[0] = (unsigned)(profile[0] / 100 / frames);
+        shown_ms[1] = (unsigned)(profile[1] / 100 / frames);
+        shown_ms[2] = (unsigned)(profile[2] / 100 / frames);
+        shown_ms[3] = (unsigned)(profile[3] / 100 / frames);
+        shown_ms[4] = (unsigned)(profile[4] / 100 / frames);
+        memset(profile, 0, sizeof(profile));
+        waited_us = 0;
+        frames = 0;
+        window = now;
+    }
+    if (!text_at || now - text_at >= 250000) {
+        text_at = now;
+        shown_ram = (unsigned)(_arch_mem_top - 0x10000 - (uintptr_t)sbrk(0)) + (unsigned)mallinfo().fordblks;
+        shown_vram = (unsigned)pvr_mem_available();
+        int awake = 0, friends = 0;
+        for (int i = 0; i < thing_count; i++) {
+            awake += things[i].hp > 0 && (things[i].kind == TIE || things[i].kind == TARGET || things[i].kind == SHOOTER);
+            friends += things[i].hp > 0 && ally(things[i]);
+        }
+#define MS(k) shown_ms[k] / 10, shown_ms[k] % 10
+        snprintf(rows[0], sizeof(rows[0]), "FPS %u CPU %u%% TRI %u", shot_fps, shot_cpu, triangles);
+        snprintf(rows[1], sizeof(rows[1]), "RAM %uK VRAM %uK", shown_ram / 1024, shown_vram / 1024);
+        snprintf(rows[2], sizeof(rows[2]), "POS %d %d %d RUM %d", (int)px, (int)py, (int)pz, (int)(pyaw * 57.3f));
+        snprintf(rows[3], sizeof(rows[3]), "UPD %u.%u SCR %u.%u SUE %u.%u", MS(0), MS(1), MS(2));
+        snprintf(rows[4], sizeof(rows[4]), "ESC %u.%u HUD %u.%u MS", MS(3), MS(4));
+        snprintf(rows[5], sizeof(rows[5]), "OBJ %d ENE %d ALI %d MUE %d", thing_count, awake, friends, kills);
+        snprintf(rows[6], sizeof(rows[6]), "REGLAS %d/%d V1 %d V2 %d", script.live(), script.count,
+                 (int)script.vars[1], (int)script.vars[2]);
+        snprintf(rows[7], sizeof(rows[7]), "%s F%d %s", strrchr(level_path ? level_path : "/mision", '/') + 1,
+                 phase + 1, ending == 2 ? "GANADO" : ending == -1 ? "PERDIDO" : by_script ? "GUION" : "MUERTES");
+#undef MS
+    }
+    ui_box(386, 78, 636, 78 + 8 * 15 + 6, 0xA0000000);
+    for (int i = 0; i < 8; i++) ui_text(391, 81 + i * 15, i == 7 && ending == -1 ? 0xFFFF6060 : 0xFFE0FFE0, 0.6f, "%s", rows[i]);
+}
+
 static void hud(void) {
     pvr_prim(&hud_hdr, sizeof(hud_hdr));
     const float inv = 10.0f;
+    const bool art = ui_have_art();  // the game's sprites go in the 2D layer below
+    float cross_x = 0, cross_y = 0, mark_x = 0, mark_y = 0;
+    int cross = 0, mark = 0;  // mark: 1 a lock box, 2 an arrow at the edge
     // crosshair, 60 m ahead of the ship
     float c[3], cp = cosf(ppitch);
     to_camera(px + sinf(pyaw) * cp * 90 - cam_x, py - sinf(ppitch) * 90 - cam_y,
               pz + cosf(pyaw) * cp * 90 - cam_z, c);
     if (c[2] > NEAR_Z) {
         float x = 320 + FOCAL * c[0] / c[2], y = 240 - FOCAL * c[1] / c[2];
-        quad(x - 14, y - 1, x - 5, y + 1, inv, 0xFF60FF80);
-        quad(x + 5, y - 1, x + 14, y + 1, inv, 0xFF60FF80);
-        quad(x - 1, y - 14, x + 1, y - 5, inv, 0xFF60FF80);
-        quad(x - 1, y + 5, x + 1, y + 14, inv, 0xFF60FF80);
+        if (art) {
+            cross = 1, cross_x = x, cross_y = y;
+        } else {
+            quad(x - 14, y - 1, x - 5, y + 1, inv, 0xFF60FF80);
+            quad(x + 5, y - 1, x + 14, y + 1, inv, 0xFF60FF80);
+            quad(x - 1, y - 14, x + 1, y - 5, inv, 0xFF60FF80);
+            quad(x - 1, y + 5, x + 1, y + 14, inv, 0xFF60FF80);
+        }
     }
     // the objective: a box on it, or a mark on the edge of the screen toward it
     const Thing* t = objective();
@@ -1074,7 +1301,15 @@ static void hud(void) {
         float o[3];
         to_camera(t->x - cam_x, t->y + (t->kind == TOWER ? 70 : 0) - cam_y, t->z - cam_z, o);
         float x = 320 + FOCAL * o[0] / fmaxf(o[2], 1.0f), y = 240 - FOCAL * o[1] / fmaxf(o[2], 1.0f);
-        if (o[2] > 1 && x > 20 && x < 620 && y > 20 && y < 460) {
+        if (art) {
+            const bool on = o[2] > 1 && x > 20 && x < 620 && y > 20 && y < 460;
+            if (!on) {
+                const float n = sqrtf(o[0] * o[0] + o[1] * o[1]) + 0.01f;
+                x = 320 + o[0] / n * 200;
+                y = 240 - o[1] / n * 200;
+            }
+            mark = on ? 1 : 2, mark_x = x, mark_y = y;
+        } else if (o[2] > 1 && x > 20 && x < 620 && y > 20 && y < 460) {
             quad(x - 12, y - 12, x + 12, y - 10, inv, 0xFFFFC020);
             quad(x - 12, y + 10, x + 12, y + 12, inv, 0xFFFFC020);
             quad(x - 12, y - 10, x - 10, y + 10, inv, 0xFFFFC020);
@@ -1086,29 +1321,23 @@ static void hud(void) {
             quad(x - 7, y - 7, x + 7, y + 7, inv, 0xFFFFC020);
         }
     }
-    quad(28, 440, 232, 456, inv, 0xFF202830);
-    quad(30, 442, 30 + 2 * health, 454, inv + 1, health > 35 ? 0xFF40C0FF : 0xFFFF4030);
-    // counters of the script: towers left, or flights left
-    const int total = world ? (by_script ? 0 : goal) : phase == 0 ? script.vars[13] : phase == 1 ? 6 : 1;
-    const int done = world ? kills
-        : phase == 0 ? script.vars[11] : phase == 1 ? script.vars[23] : script.bit(PORT_BIT);
-    for (int i = 0; i < total && i < 24; i++)
-        quad(610 - i * 14, 442, 620 - i * 14, 454, inv, i < total - done ? 0xFFFFC020 : 0xFF404040);
-    triangles += 20;
-
-    if (banner_time > 0) {
-        size_t length = strlen(text_shown[0]);
-        float width = length * 12.0f, x = 320 - width / 2, u = width / 512;
-        pvr_prim(&text_hdr, sizeof(text_hdr));
-        emit(x, 88, inv, 0, 24 / 64.0f, 0xFFFFE070, false);
-        emit(x, 64, inv, 0, 0, 0xFFFFE070, false);
-        emit(x + width, 88, inv, u, 24 / 64.0f, 0xFFFFE070, false);
-        emit(x + width, 64, inv, u, 0, 0xFFFFE070, true);
+    // from here the 2D layer is text and boxes
+    ui_begin(true);
+    triangles += 4;
+    if (cross) ui_sprite(SP_CROSS, cross_x - 32, cross_y - 24, 64, 48, 0xFF60FF80);
+    if (mark == 1) ui_sprite(SP_LOCK_L, mark_x - 33, mark_y - 33, 66, 66, 0xFFFFC020);
+    if (mark == 2) ui_sprite(SP_MARK, mark_x - 12, mark_y - 12, 24, 24, 0xFFFFC020);
+    hud_panels();
+    if (banner_time > 0) ui_game_text(320 - ui_game_width(1, banner_text) / 2, 64, 0xFFFFE070, 1, "%s", banner_text);
+    if (paused) {
+        const char* line = "PAUSA   START: SEGUIR   Y: MENU";
+        ui_box(120, 190, 520, 250, 0xA0000000);
+        ui_game_text(320 - ui_game_width(0.8f, line) / 2, 208, 0xFFFFFFFF, 0.8f, "%s", line);
     }
+    if (debug_on) debug_overlay();
 }
 
-bool game_start(const char* path, int first_phase) {
-    if (!text_texture) text_texture = pvr_mem_malloc(512 * 64 * 2);
+bool game_start(const char* path, int first_phase, bool autoplay) {
     pvr_poly_cxt_t cxt;
     pvr_poly_cxt_col(&cxt, PVR_LIST_OP_POLY);
     cxt.gen.culling = PVR_CULLING_NONE;
@@ -1116,18 +1345,17 @@ bool game_start(const char* path, int first_phase) {
     pvr_poly_cxt_col(&cxt, PVR_LIST_TR_POLY);
     cxt.gen.culling = PVR_CULLING_NONE;
     pvr_poly_compile(&hud_hdr, &cxt);
-    pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_ARGB1555 | PVR_TXRFMT_NONTWIDDLED, 512, 64,
-                     text_texture, PVR_FILTER_NONE);
-    cxt.gen.culling = PVR_CULLING_NONE;
-    pvr_poly_compile(&text_hdr, &cxt);
-    memset(text_shown, 0, sizeof(text_shown));
     effects_init();
-    demo = true;
+    demo = autoplay;
     paused = false;
     level_path = path;
     world = path != nullptr;
-    return text_texture && load_phase(world ? 0 : first_phase);
+    return load_phase(world ? 0 : first_phase);
 }
+
+void game_waited(uint64_t us) { waited_us += us; }
+void game_set_debug(bool on) { debug_on = on; }
+bool game_debug(void) { return debug_on; }
 
 bool game_may_leave(void) { return paused || ending == -1 || ending == 2; }
 
@@ -1137,6 +1365,8 @@ unsigned game_frame(const cont_state_t* pad, uint32_t pressed, float dt) {
         else if (ending == 2) load_phase(0);
         else paused = !paused;
     }
+    if (pad && pad->ltrig > 20 && pad->rtrig > 20 && (pressed & CONT_B)) debug_on = !debug_on;
+    const uint64_t u0 = timer_us_gettime64();
     if (!paused) {
         update(pad, pressed, dt);
         if (banner_time > 0) banner_time -= dt;
@@ -1147,6 +1377,8 @@ unsigned game_frame(const cont_state_t* pad, uint32_t pressed, float dt) {
         if (rest > 6) load_phase(0);
     }
     if (!file) return 0;
+    const uint64_t u1 = timer_us_gettime64();
+    profile[0] += u1 - u0;
     engine(!paused && ending != -1);
 
     cam_sp = sinf(ppitch * 0.8f + 0.06f);
@@ -1164,6 +1396,7 @@ unsigned game_frame(const cont_state_t* pad, uint32_t pressed, float dt) {
         triangles += terrain_draw(cam_x, cam_y, cam_z, pyaw, ppitch * 0.8f + 0.06f);
     else
         stars();
+    if (world && models[WORLD_SKY].count) draw(WORLD_SKY, cam_x, cam_y, cam_z, 0, 0, 0);
     const uint64_t t1 = timer_us_gettime64();
     int column = (int)((cam_x - origin_x) / cell), row = (int)((cam_z - origin_z) / cell);
     int reach = (int)(FAR_Z / cell) + 1;
@@ -1217,10 +1450,14 @@ unsigned game_frame(const cont_state_t* pad, uint32_t pressed, float dt) {
     if (torpedo_life > 0) draw_bolt({torpedo_x, torpedo_y, torpedo_z, 200, 0, 0, 1, true});
     pvr_list_finish();
 
+    const uint64_t h0 = timer_us_gettime64();
     pvr_list_begin(PVR_LIST_TR_POLY);
     draw_blasts();
     hud();
     pvr_list_finish();
+    profile[2] += t1 - t0;
+    profile[3] += t2 - t1;
+    profile[4] += timer_us_gettime64() - h0;
     if (world) {  // a line every 5 s: what the level is doing and where the frame goes
         static float clock;
         static uint64_t ground_us, scene_us;

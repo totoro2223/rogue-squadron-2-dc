@@ -13,7 +13,7 @@ model of each in the top byte of its first word), no rules, paths, and then
   u32 scenery; per piece: u32 model, f32 x, y, z, yaw
   u32 width, depth of the height field (0: none), f32 cell, f32 step,
   s8 heights and u8 light, padded to 4
-Models 0-63 are tiles (near, far), 64 is the player's craft, then pairs: near, far.
+Models 0-63 are tiles (near, far), 64 is the player's craft, 65 the sky dome (maybe empty), then pairs: near, far.
 """
 import math
 import os
@@ -29,8 +29,11 @@ TILES = 32
 PLAYER = 2 * TILES
 MAX_MODELS = 160
 MAX_TEXTURES = 127
-NEAR_VERTICES, FAR_VERTICES = 900, 90
-PLAYER_VERTICES = 1000
+NEAR_VERTICES, FAR_VERTICES = 1800, 450
+PLAYER_VERTICES = 2500
+# models whose skeleton scales them (the nodes of their _su); the mesh alone is a fraction of the size
+SCALE = {"atstAI": 2.5, "atatAI": 2.3}
+SKY = re.compile(r"sky\d\d(_nb)?$", re.I)
 # level, pack, phase files
 LEVELS = [(0, 0, "01"), (2, 0, "01 02"), (3, 0, "01"), (4, 1, "01 02"), (5, 1, "01"), (6, 1, "01"),
           (7, 1, "01"), (8, 2, "01 02"), (9, 2, "01 02"), (10, 2, "01 02"), (11, 2, "01"), (12, 3, "01"),
@@ -53,17 +56,27 @@ TARGETS = {0x28, 0x2A, 0x2B, 0x35, 0x36, 0x3A, 0x3B, 0x3E, 0x43, 0x4A, 0x58, 0x5
 
 ASLEEP = 0x80  # in the ships byte of a flight: it waits for a rule to start it
 WINS = 1 << 31  # in the rule count: the level's own rules say when it is won
-KNOWN = {0x10, 0x11, 0x12, 0x13, 0x14}  # conditions script.cpp can tell
+KNOWN = {0x0B, 0x0D, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14}  # conditions script.cpp can tell
+
+
+def raw(rule):
+    """[(is condition, the instruction's bytes)] of a rule."""
+    out, p = [], 8
+    for i in range(rule[1] + rule[2]):
+        out.append((i < rule[1], rule[p:p + 4 * rule[p + 1]]))
+        p += 4 * rule[p + 1]
+    return out
 
 
 def walk(rule):
     """[(is condition, opcode, arg, value word)] of a rule."""
-    out, p = [], 8
-    for i in range(rule[1] + rule[2]):
-        value = struct.unpack_from(">I", rule, p + 4)[0] if rule[p + 1] > 1 else 0
-        out.append((i < rule[1], rule[p], rule[p + 2] << 8 | rule[p + 3], value))
-        p += 4 * rule[p + 1]
-    return out
+    return [(cond, b[0], b[2] << 8 | b[3], struct.unpack_from(">I", b, 4)[0] if b[1] > 1 else 0)
+            for cond, b in raw(rule)]
+
+
+def seen(rule):
+    """The objects a rule's distance conditions look at."""
+    return {i for cond, b in raw(rule) if cond and b[0] == 0x0B for i in (b[2] << 8 | b[3], b[8] << 8 | b[9])}
 
 
 def written(rules):
@@ -74,26 +87,29 @@ def written(rules):
             if cond:
                 continue
             if op == 0x54:
-                bits.add(arg & 255)
+                bits.add(arg & 127)
             elif op == 0x50:
                 counters.add(arg & 255)
             elif op == 0x51:
                 counters.add(value >> 16 & 255)
             elif op == 0x4D:
-                timers.add(arg & 255)
+                timers.add(arg & 63)
     return bits, counters, timers
 
 
 def sure(rule, known):
     """Whether script.cpp can tell if all of the rule's conditions hold: it knows the
     kind, and whatever it looks at is something the level's own rules write."""
-    bits, counters, timers = known
+    bits, counters, timers = known[:3]
+    alive, placed = known[3:] if len(known) > 3 else (None, None)  # objects with a health, with a place
     for cond, op, arg, value in walk(rule):
         if not cond:
             continue
         if op not in KNOWN:
             return False
-        if op == 0x14 and arg >> 8 not in bits or op == 0x11 and arg >> 8 not in timers:
+        if placed is not None and (op in (0x0D, 0x0F) and arg not in alive or op == 0x0B and not seen(rule) <= placed):
+            return False
+        if op == 0x14 and (arg >> 15 and arg >> 8 & 127 not in bits) or op == 0x11 and arg >> 8 & 63 not in timers:
             return False
         if op == 0x13 and arg >> 8 not in counters:
             return False
@@ -136,6 +152,11 @@ def named(record, known):
 
 def vertices(batches):
     return sum(len(s) for _, _, strips in batches for s in strips)
+
+
+def scaled(batches, k):
+    return [(key, color, [[([c * k for c in p], n, uv) for p, n, uv in s] for s in strips])
+            for key, color, strips in batches]
 
 
 def reduced(batches, budget):
@@ -233,6 +254,16 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
                     return found
         return []
 
+    def sky(far):
+        """The level's sky dome, as big as `far` times 1.6, around the camera."""
+        names = sorted(known.values(), key=lambda n: (n.lower().endswith("_nb"), n))
+        for name in names:
+            found = SKY.match(name) and fetch(name)
+            if found:
+                top = max(sum(c * c for c in p) ** 0.5 for _, _, strips in found for s in strips for p, _, _ in s)
+                return scaled(found, 1.6 * far / top)
+        return []
+
     field = None
     try:
         heights, width, depth, cell, step = terrain.load(phase)
@@ -253,8 +284,12 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
     own = fetch(known.get("tievader" if imperial_player else "xwing_wm", ""), ("00", "02", None))
     own = own or fetch("XWing_wm", ("xw",))  # not every level carries it
     models.append(reduced(own, PLAYER_VERTICES))  # seen from behind, 22 m away
+    models.append(sky(1500.0 if field or tiles else 6000.0))  # as far as game.cpp sees: SKY
 
-    things, scenery, loose = place(records(phase, here), known, imperial_player, level.names(phase, here))
+    recs = records(phase, here)
+    things, scenery, loose = place(recs, known, imperial_player, level.names(phase, here))
+    spot = {ident: struct.unpack_from(">3f", data, 16) for _, ident, data in recs if len(data) >= 0x24}
+    alive = {t[8] for t in things if t[0] in (START, FLIGHT, GROUP, TARGET, SHOOTER)}
     splines = dict(level.splines(phase, here))
     # the level's own list is longer than we can hold: the most used models first
     count = {}
@@ -268,6 +303,8 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
         found = fetch(name)
         if not found:
             continue
+        if name in SCALE:
+            found = scaled(found, SCALE[name])
         index[name] = len(models)
         crowd = count[name] > 60  # a forest: every tree has to be cheap
         models.append(reduced(found, NEAR_VERTICES // 6 if crowd else NEAR_VERTICES))
@@ -277,7 +314,7 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
     # port cannot tell (a distance, the player's state) they fly from the beginning
     every = [r for t in things for r in (t[9] if t[0] != GROUP else []) + t[10]] + loose
     while True:  # only rules whose conditions can be told count, and so do only their writes
-        known = written(every)
+        known = written(every) + (alive, set(spot))
         left = [r for r in every if sure(r, known)]
         if len(left) == len(every):
             break
@@ -313,7 +350,7 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
 
     # the textures of the models drawn most come first; past the limit, flat
     order = {k: i for i, k in enumerate(list(textures)[:MAX_TEXTURES])}
-    side, level.MAX_SIDE = level.MAX_SIDE, 64
+    side, level.MAX_SIDE = level.MAX_SIDE, 128  # VQ: a 128 side costs less than the 64 of RGB565 did
     body = [level.texture(*textures[k]) for k in order]
     level.MAX_SIDE = side
     for batches in models:
@@ -325,6 +362,8 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
     body.append(tiles + bytes(-len(tiles) % 4))
     body += [struct.pack("<I4f", *o) for o in placed]
     body.append(struct.pack("<%dH" % len(ids), *ids) + bytes(-2 * len(ids) % 4))
+    where = sorted({i for _, r in script for i in seen(r)})  # where the rules measure from, by number
+    body.append(struct.pack("<I", len(where)) + b"".join(struct.pack("<I3f", i, *spot[i]) for i in where))
     body.append(struct.pack("<I", len(script) | WINS * any(decides(r, known) for _, r in script)))
     body += [struct.pack("<2I", owner, len(rule)) + rule + bytes(-len(rule) % 4) for owner, rule in script]
     body.append(struct.pack("<I", len(paths)))
@@ -344,7 +383,8 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
     enemies = sum((o[0] >> 8 & 127) if o[0] & 255 == FLIGHT else (o[0] & 255) in (TARGET, SHOOTER)
                   for o in placed)
     ground = "relief" if field else "tiles" if tiles else "space"
-    return head + b"".join(body), f"{ground}, {len(models)} models, {enemies} enemies, {len(scenery)} scenery"
+    wins = sum(decides(r, known) for _, r in script)
+    return head + b"".join(body), f"{ground}, {len(models)} models, {enemies} enemies, {len(scenery)} scenery, {len(script)} rules, {wins} win"
 
 
 def pack_shade(normal, color):
@@ -381,7 +421,7 @@ def test():
     none, timers = (set(), set(), set()), (set(), set(), {2})
     assert decides(win, timers) and not decides(win, none) and not decides(win[:12] + bytes([0x2F, 1, 1, 0]), timers)
     wake = bytes([1, 1, 1, 0, 0, 3, 0, 0, 0x14, 1, 0, 1, 0x41, 2, 0, 9, 0, 1, 0, 0])
-    assert started(wake, ({0}, set(), set())) == {9} and not started(wake[:8] + bytes([0x0F]) + wake[9:], none)
+    assert started(wake, ({0}, set(), set())) == {9} and not started(wake[:8] + bytes([0x0C]) + wake[9:], none)
     # 3x3 points of period 2, moved one cell in x
     assert shifted(bytes([1, 2, 1, 3, 4, 3, 1, 2, 1]), 3, 3, 1, 0) == bytes([2, 1, 2, 4, 3, 4, 2, 1, 2])
     print("ok")

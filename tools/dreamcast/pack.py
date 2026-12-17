@@ -19,6 +19,7 @@ import struct
 import sys
 
 import mesh
+import vq
 
 LIGHT = (0.37, 0.81, 0.45)
 
@@ -38,12 +39,24 @@ def rgb565(image):
                     for r, g, b in zip(image[0::3], image[1::3], image[2::3]))
 
 
-def pack(meshes, mats):
+VQ_FROM = 16  # the textures at least this wide (both ways) are VQ: an eighth of the size
+
+
+def texel_data(width, height, image):
+    """u16 width (with vq.FLAG when VQ), u16 height, then the texels: RGB565 twiddled by the loader,
+    or the codebook and indices of a VQ texture (made square)."""
+    if min(width, height) >= VQ_FROM:
+        side, data = vq.encode(width, height, image)
+        return struct.pack("<2H", side | vq.FLAG, side) + data
+    return struct.pack("<2H", width, height) + rgb565(image)
+
+
+def pack(meshes, mats, centred=True):
     batches = {}
     for _, _, strips, material in meshes:
         batches.setdefault(material, []).extend(s for s in strips if len(s) >= 3)
     points = [p for strips in batches.values() for s in strips for p, _, _ in s]
-    middle = [(min(c) + max(c)) / 2 for c in zip(*points)]
+    middle = [(min(c) + max(c)) / 2 for c in zip(*points)] if centred else [0, 0, 0]  # a room keeps its origin
     radius = max(math.dist(p, middle) for p in points)
 
     textures, body = [], []
@@ -51,7 +64,7 @@ def pack(meshes, mats):
         color, texture = mats[material]
         if texture:
             width, height, image = texture
-            textures.append(struct.pack("<2H", width, height) + rgb565(image))
+            textures.append(texel_data(width, height, image))
         body.append(struct.pack("<iI", len(textures) - 1 if texture else -1, sum(map(len, strips))))
         body += [struct.pack("<5f2I", *(p[k] - middle[k] for k in range(3)), *uv,
                              shade(n, color), i == len(s) - 1)

@@ -4,6 +4,7 @@
 
 struct TerrainLook {
     uint32_t ground, haze, sky;  // 0xRRGGBB
+    int detail;                  // the ground's texture: 0 sand, 1 snow, 2 grass, 3 rock
 };
 
 // points: width*depth s8 heights then width*depth u8 light; must outlive the terrain.

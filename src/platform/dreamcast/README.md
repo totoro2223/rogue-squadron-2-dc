@@ -50,8 +50,14 @@ Un nivel cuyo guion tiene una regla de victoria decidible se gana por su guion;
 los otros ocho (`l02_01`, `l05_01`, `l06_01`, `l07_01`, `l10_01`, `l10_02`,
 `l12_01`, `l17_01`) siguen pidiendo derribar hasta 20 enemigos. En una regla,
 `2f` con 0 es victoria y con otro valor derrota (se verificÃ³ con la primera
-misiÃ³n; en los demÃ¡s niveles es lo que se supone). Sin implementar: condiciones de distancia y estado del jugador (`0x0f`,
-`0x0b`...), y las acciones de voces, cÃ¡maras, textos y formaciones.
+misiÃ³n; en los demÃ¡s niveles es lo que se supone). Implementadas ademÃ¡s tres condiciones de objeto: `0x0b` (distancia entre
+dos objetos), `0x0d` (un vuelo estÃ¡ destruido) y `0x0f` (porcentaje de vida
+restante); los aliados reciben daÃ±o y su muerte dispara las reglas. Sin
+implementar: `0x0c`, `0x02`, `0x03`, `0x07` y las acciones de voces, cÃ¡maras,
+textos y formaciones. Pruebas rÃ¡pidas sobre un disco ya armado:
+`tools/dreamcast/quick-test.ps1 -Picks 3,15,6 -Seconds 40`.
+
+Interfaz (`ui.cpp`: atlas de glifos del BIOS en la lista translÃºcida): menÃº principal (jugar, selector, visor, opciones), HUD con escudos, velocidad, radar y contadores, y un medidor de depuraciÃ³n como el de Carmageddon 2 (FPS, CPU, RAM/VRAM, posiciÃ³n, tiempos por secciÃ³n, reglas vivas); se oculta con L+R+B. `quick-test.ps1 -Picks -1 -Shots 18` captura el tÃ­tulo; `-Shots` saca F12 a esos segundos. El suelo lleva una textura de detalle generada (arena, nieve, hierba, roca), no la del juego. Condiciones sin implementar: 0x0c, 0x02, 0x03 (comparan el campo +872 de un objeto global) y 0x07.
 
 
 ## Primera misiÃ³n
@@ -109,3 +115,33 @@ metros). El TIE tiene tres niveles: hasta 60 m, hasta 180 m y mÃ¡s lejos.
 Autotest de las reglas en PC:
 
     g++ -DSCRIPT_TEST src/platform/dreamcast/script.cpp -o scripttest && ./scripttest
+
+**Arte propio del juego.** `tools/dreamcast/ui_assets.py` convierte, del disco que extrajiste, la imagen del título, los botones START/OPTIONS y los sprites del HUD (mira, marcas de blanco, anillo de escudos, dígitos, anillo del radar) a `ui.r2u` y `title.r2b`, y la tipografía Franklin Gothic de los menús a `font.r2f` (el medidor de debug sigue con la fuente de la BIOS). Sin esos archivos el HUD y los menús usan las cajas y el texto de la fuente BIOS. Siguen siendo propios: los textos del selector, las opciones y los rótulos, y la disposición del HUD, que es una aproximación porque aún no leo los layouts originales.
+
+**Front end en 3D.** Los menús del juego original son escenas 3D (`data/frontend`: símbolo rebelde, casco, medallas, transiciones, y por pantalla un nodo `_su` y una animación `_an`). `tools/dreamcast/frontend.py` corta el símbolo, el casco y las cuatro medallas como modelos del visor. El menú principal gira el símbolo detrás de las opciones y el título es la imagen del juego con START. `frontend.py` también escribe `menu.txt`: los textos del juego en español (`text/Spanish`, claves `FrntEnd/...`) y las posiciones de cada pantalla leídas de sus nodos `_su` (traslación en la palabra 22 de cada nodo de 104 bytes; se toma como píxeles con el origen en el centro, una suposición). Con eso la pantalla de título pone START y OPTIONS donde las pone el juego, y OPCIONES muestra sus siete entradas con sus textos y posiciones. De OPCIONES solo "opciones de juego" hace algo (la info de debug). Falta leer las animaciones `_an` (cámara, transiciones), las medallas en la pantalla de resultados y las cortinas (`calWipe`, `dsWipe`).
+
+La sala de briefing del selector (`briefing`: `rbr_table`, `rbr_center`) y los modelos de hangar de cada nave
+(`plCraft/*_ha`, reducidos a ~4500 vÃ©rtices y texturas de 128) salen de tu disco en `frontend.py`. La cÃ¡mara de la
+sala y la caÃ­da de los Ã­tems de OPCIONES usan las curvas de `_rbr_cam0_an` y `options_an`, decodificadas
+(pistas de polinomios cÃºbicos por tramos; los valores finales coinciden con las posiciones de `_su`) y muestreadas
+a `anim.txt`. Sin decodificar: el resto de las `_an` (tÃ­tulo, cortinas, subpantallas) y el giro de la mesa (pista 0).
+Sin mÃºsica todavÃ­a: el juego usa MusyX (no iMUSE) y sus canciones no estÃ¡n decodificadas.
+
+## Música (en curso)
+
+El juego no usa iMUSE sino MusyX (Factor 5). `tools/dreamcast/musyx.py` lista lo ya decodificado de `audio/data`:
+39 grupos (cada uno con su pool de macros, su directorio de muestras y sus muestras DSP-ADPCM); los grupos 20 a 38
+son de canciones (19 grupos, 1 a 26 canciones cada uno, de 400 B a 33 KB, de 2 a 41 pistas). Cada pista parece una
+lista de eventos de 6 bytes (nota, velocidad, delta u16, duración u16). Falta decodificar qué muestra suena para cada
+programa (macros, keymaps y layers del pool), los controladores y los bucles.
+
+Alternativa pensada para la consola, en vez de portar el sintetizador MusyX: convertir cada canción a una lista
+compacta de eventos propia y sus instrumentos a ADPCM de AICA (`wav2adpcm` de KOS, 22 kHz mono, sólo las muestras
+que usa la canción; un grupo suele pesar 0,5 a 1 MB, entra en los 2 MB de la AICA), y reproducirla con un secuenciador
+de 60 Hz sobre canales de la AICA. No hay música en esta versión.
+
+## Texturas VQ
+
+Las texturas de niveles y naves se guardan en VQ (un libro de 2 KB y un byte por cada 2x2 texels, torcidas, con
+`pvrtex` de KOS y una caché en `%TEMP%\r2dc_vq`): un octavo del tamaño de RGB565. Con eso los niveles pasan de
+64 a 128 de lado en menos memoria que antes. El ancho lleva 0x8000 si la textura es VQ. Sin mipmaps todavía.
