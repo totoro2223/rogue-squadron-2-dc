@@ -116,9 +116,9 @@ Autotest de las reglas en PC:
 
     g++ -DSCRIPT_TEST src/platform/dreamcast/script.cpp -o scripttest && ./scripttest
 
-**Arte propio del juego.** `tools/dreamcast/ui_assets.py` convierte, del disco que extrajiste, la imagen del tÌtulo, los botones START/OPTIONS y los sprites del HUD (mira, marcas de blanco, anillo de escudos, dÌgitos, anillo del radar) a `ui.r2u` y `title.r2b`, y la tipografÌa Franklin Gothic de los men˙s a `font.r2f` (el medidor de debug sigue con la fuente de la BIOS). Sin esos archivos el HUD y los men˙s usan las cajas y el texto de la fuente BIOS. Siguen siendo propios: los textos del selector, las opciones y los rÛtulos, y la disposiciÛn del HUD, que es una aproximaciÛn porque a˙n no leo los layouts originales.
+**Arte propio del juego.** `tools/dreamcast/ui_assets.py` convierte, del disco que extrajiste, la imagen del t√≠tulo, los botones START/OPTIONS y los sprites del HUD (mira, marcas de blanco, anillo de escudos, d√≠gitos, anillo del radar) a `ui.r2u` y `title.r2b`, y la tipograf√≠a Franklin Gothic de los men√∫s a `font.r2f` (el medidor de debug sigue con la fuente de la BIOS). Sin esos archivos el HUD y los men√∫s usan las cajas y el texto de la fuente BIOS. Siguen siendo propios: los textos del selector, las opciones y los r√≥tulos, y la disposici√≥n del HUD, que es una aproximaci√≥n porque a√∫n no leo los layouts originales.
 
-**Front end en 3D.** Los men˙s del juego original son escenas 3D (`data/frontend`: sÌmbolo rebelde, casco, medallas, transiciones, y por pantalla un nodo `_su` y una animaciÛn `_an`). `tools/dreamcast/frontend.py` corta el sÌmbolo, el casco y las cuatro medallas como modelos del visor. El men˙ principal gira el sÌmbolo detr·s de las opciones y el tÌtulo es la imagen del juego con START. `frontend.py` tambiÈn escribe `menu.txt`: los textos del juego en espaÒol (`text/Spanish`, claves `FrntEnd/...`) y las posiciones de cada pantalla leÌdas de sus nodos `_su` (traslaciÛn en la palabra 22 de cada nodo de 104 bytes; se toma como pÌxeles con el origen en el centro, una suposiciÛn). Con eso la pantalla de tÌtulo pone START y OPTIONS donde las pone el juego, y OPCIONES muestra sus siete entradas con sus textos y posiciones. De OPCIONES solo "opciones de juego" hace algo (la info de debug). Falta leer las animaciones `_an` (c·mara, transiciones), las medallas en la pantalla de resultados y las cortinas (`calWipe`, `dsWipe`).
+**Front end en 3D.** Los men√∫s del juego original son escenas 3D (`data/frontend`: s√≠mbolo rebelde, casco, medallas, transiciones, y por pantalla un nodo `_su` y una animaci√≥n `_an`). `tools/dreamcast/frontend.py` corta el s√≠mbolo, el casco y las cuatro medallas como modelos del visor. El men√∫ principal gira el s√≠mbolo detr√°s de las opciones y el t√≠tulo es la imagen del juego con START. `frontend.py` tambi√©n escribe `menu.txt`: los textos del juego en espa√±ol (`text/Spanish`, claves `FrntEnd/...`) y las posiciones de cada pantalla le√≠das de sus nodos `_su` (traslaci√≥n en la palabra 22 de cada nodo de 104 bytes; se toma como p√≠xeles con el origen en el centro, una suposici√≥n). Con eso la pantalla de t√≠tulo pone START y OPTIONS donde las pone el juego, y OPCIONES muestra sus siete entradas con sus textos y posiciones. De OPCIONES solo "opciones de juego" hace algo (la info de debug). Falta leer las animaciones `_an` (c√°mara, transiciones), las medallas en la pantalla de resultados y las cortinas (`calWipe`, `dsWipe`).
 
 La sala de briefing del selector (`briefing`: `rbr_table`, `rbr_center`) y los modelos de hangar de cada nave
 (`plCraft/*_ha`, reducidos a ~4500 v√©rtices y texturas de 128) salen de tu disco en `frontend.py`. La c√°mara de la
@@ -127,21 +127,38 @@ sala y la ca√≠da de los √≠tems de OPCIONES usan las curvas de `_rbr_cam0_an` y `
 a `anim.txt`. Sin decodificar: el resto de las `_an` (t√≠tulo, cortinas, subpantallas) y el giro de la mesa (pista 0).
 Sin m√∫sica todav√≠a: el juego usa MusyX (no iMUSE) y sus canciones no est√°n decodificadas.
 
-## M˙sica (en curso)
+## M√∫sica (en curso)
 
-El juego no usa iMUSE sino MusyX (Factor 5). `tools/dreamcast/musyx.py` lista lo ya decodificado de `audio/data`:
-39 grupos (cada uno con su pool de macros, su directorio de muestras y sus muestras DSP-ADPCM); los grupos 20 a 38
-son de canciones (19 grupos, 1 a 26 canciones cada uno, de 400 B a 33 KB, de 2 a 41 pistas). Cada pista parece una
-lista de eventos de 6 bytes (nota, velocidad, delta u16, duraciÛn u16). Falta decodificar quÈ muestra suena para cada
-programa (macros, keymaps y layers del pool), los controladores y los bucles.
+El juego no usa iMUSE sino MusyX (Factor 5). `tools/dreamcast/musyx.py` lee `audio/data`: 39 grupos (los 20 a 38 son de
+canciones). De cada grupo ya se leen:
 
-Alternativa pensada para la consola, en vez de portar el sintetizador MusyX: convertir cada canciÛn a una lista
-compacta de eventos propia y sus instrumentos a ADPCM de AICA (`wav2adpcm` de KOS, 22 kHz mono, sÛlo las muestras
-que usa la canciÛn; un grupo suele pesar 0,5 a 1 MB, entra en los 2 MB de la AICA), y reproducirla con un secuenciador
-de 60 Hz sobre canales de la AICA. No hay m˙sica en esta versiÛn.
+- **Muestras** (`entries`, `pcm`): directorio de 32 bytes por muestra (id, desplazamiento, tono, frecuencia, formato,
+  cantidad, bucle, par√°metros) y datos DSP-ADPCM de GameCube (formatos 0, 1 y 5, todos con 8 bytes por 14 muestras).
+  `python musyx.py <data> <grupo> <salida.r2s> [Hz m√°x]` las baja a 22 kHz o menos y las codifica a ADPCM de la AICA
+  con `wav2adpcm` de KOS (banco: u32 cantidad; por muestra u16 id, u16 frecuencia, u32 inicio y fin de bucle, u32 bytes, datos).
+- **Macros** (`macros`): segundo pool, cabecera con los desplazamientos de macros, tablas, keymaps y layers; cada objeto es
+  u32 tama√±o, u16 id, u16 0, y comandos de 8 bytes. El comando 0x10 (byte bajo de la primera palabra) es START_SAMPLE
+  y lleva el id de la muestra.
+- **Canciones**: el primer id de cada entrada es el objeto de preparaci√≥n (programas por canal) del primer pool; el
+  segundo, el id de la canci√≥n. Para 9 canciones del grupo 20 (setup 0x58) se obtienen sus 35 muestras (755 KB a 22 kHz).
+
+Lo que todav√≠a no se decodific√≥ es la cadena programa -> layer -> keymap -> macro de las otras canciones, los
+controladores y los bucles de los eventos. Tama√±os en ADPCM de la AICA a 22 kHz: todos los grupos de canciones caben
+en los 2 MB de la AICA (de 13 a 522 KB) salvo el 20, de 3,5 MB (26 canciones); ah√≠ har√° falta el subconjunto por canci√≥n
+o bajar a 11 kHz (1,9 MB).
+
+Pensado para la consola, sin portar el sintetizador MusyX: cada canci√≥n pasa a una lista compacta de eventos propia, sus
+instrumentos a ADPCM de la AICA, y un secuenciador los toca por canales de la AICA (`music.cpp`).
+
+**Hecho (aproximado):** `tools/dreamcast/music.py` escribe `mus/*.r2b` (men√∫ y 11 temas: las 26 canciones del grupo 20 son
+la m√∫sica, 9 a 19 los temas; el nivel N toca el tema N mod 11, orden supuesto). Las notas y el ritmo son los del juego
+(eventos de 6 bytes: nota, velocidad, duraci√≥n, espera; el resto de eventos se salta). Los timbres NO: no se sabe qu√©
+instrumento pide cada pista, as√≠ que cada una usa la muestra del grupo con la nota ra√≠z m√°s cercana a su nota mediana
+(las pistas de 3 notas o menos, un golpe corto). Falta decodificar programas, controladores y bucles; no se ha o√≠do en
+una consola.
 
 ## Texturas VQ
 
 Las texturas de niveles y naves se guardan en VQ (un libro de 2 KB y un byte por cada 2x2 texels, torcidas, con
-`pvrtex` de KOS y una cachÈ en `%TEMP%\r2dc_vq`): un octavo del tamaÒo de RGB565. Con eso los niveles pasan de
-64 a 128 de lado en menos memoria que antes. El ancho lleva 0x8000 si la textura es VQ. Sin mipmaps todavÌa.
+`pvrtex` de KOS y una cach√© en `%TEMP%\r2dc_vq`): un octavo del tama√±o de RGB565. Con eso los niveles pasan de
+64 a 128 de lado en menos memoria que antes. El ancho lleva 0x8000 si la textura es VQ. Cada textura lleva su cadena de mipmaps (bit 0x4000 del ancho), la PowerVR elige el nivel seg√∫n la distancia.

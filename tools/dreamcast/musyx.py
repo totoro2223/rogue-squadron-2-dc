@@ -2,7 +2,8 @@
 """The structure of the game's sound file (audio/data, MusyX), as far as it is decoded.
 
 Usage:
-  python tools/dreamcast/musyx.py <extracted data dir>      list groups, banks and songs
+  python tools/dreamcast/musyx.py <extracted data dir> [group]   list groups, banks and songs; or the samples of one group;
+  python tools/dreamcast/musyx.py <data dir> <group> <out.r2s> [max Hz]   convert a group's samples to AICA ADPCM
 
 File layout (all big endian):
   0x0000  u32 pool offset, u32 group table offset, u32 12, u32 29, then offsets of id lists (u16 lists ended by ffff)
@@ -18,7 +19,12 @@ File layout (all big endian):
 """
 import os
 import struct
+import subprocess
 import sys
+import tempfile
+import wave
+
+WAV2ADPCM = os.environ.get("WAV2ADPCM", r"D:\DreamSDK\opt\toolchains\dc\kos\utils\wav2adpcm\wav2adpcm.exe")
 
 
 def groups(d):
@@ -44,9 +50,164 @@ def tracks(d, song):
     return [o for o in struct.unpack_from(">%dI" % n, d, offset + table) if o < size]
 
 
+def entries(d, g):
+    """The samples of a group: dicts with id, offset (in the group's sample data), rate, count, loop
+    (start, length; length 0 = no loop), adpcm (the 40 byte parameters: u8 0, u8 8 (bytes per frame),
+    u8 first frame header, u8 ?, s16 history 1 and 2, then 8 pairs of coefficients)."""
+    at = g["sdir"][0]
+    out = []
+    while struct.unpack_from(">I", d, at + 32 * len(out))[0] != 0xFFFFFFFF:
+        i = len(out)
+        sid, off, _, word, count, start, length, param = struct.unpack_from(">HxxIIIIIII", d, at + 32 * i)
+        out.append({"id": sid, "offset": off, "pitch": word >> 24, "rate": word & 0xFFFF, "format": count >> 24,
+                    "count": count & 0xFFFFFF, "loop": (start, length), "adpcm": d[at + param:at + param + 40]})
+    return out
+
+
+def dsp(data, count, coefs, hist=(0, 0)):
+    """Nintendo DSP ADPCM (8 byte frames, 14 samples each) to a list of 16 bit samples."""
+    h1, h2 = hist
+    out = []
+    for f in range((count + 13) // 14):
+        head = data[8 * f]
+        scale, c1, c2 = 1 << (head & 15), coefs[2 * (head >> 4)], coefs[2 * (head >> 4) + 1]
+        for k in range(min(14, count - 14 * f)):
+            byte = data[8 * f + 1 + k // 2]
+            n = (byte >> 4) if k % 2 == 0 else (byte & 15)
+            n -= 16 if n > 7 else 0
+            v = max(-32768, min(32767, ((n * scale << 11) + 1024 + c1 * h1 + c2 * h2) >> 11))
+            out.append(v)
+            h2, h1 = h1, v
+    return out
+
+
+def pcm(d, g, e):
+    """The samples of one entry as 16 bit PCM (DSP ADPCM)."""
+    start = g["samples"][0] + e["offset"]
+    if e["format"] not in (0, 1, 5):  # all three are DSP ADPCM (0.57 bytes per sample)
+        return None
+    coefs = struct.unpack_from(">16h", e["adpcm"], 8)
+    return dsp(d[start:start + (e["count"] + 13) // 14 * 8], e["count"], coefs)
+
+
+def macros(d, g):
+    """{id: bytes of 8 byte commands} from the group's second pool (header: offsets of macros, tables, keymaps, layers)."""
+    p, size = g["pool2"]
+    b = d[p:p + size]
+    at = struct.unpack_from(">I", b, 0)[0]
+    end = min([o for o in struct.unpack_from(">3I", b, 4) if o] + [size])
+    out = {}
+    while at + 8 <= end:
+        n, mid = struct.unpack_from(">IHxx", b, at)
+        if n < 8:
+            break
+        out[mid] = b[at + 8:at + n]
+        at += n
+    return out
+
+
+def setup(d, g, sid):
+    """The ids (macros first) of the objects a song's setup needs, or None if it is not in this group:
+    the objects of the first pool are u32 size, u16 id, u16 0, then 8 offsets of u16 lists ended by ffff."""
+    p, size = g["pool"]
+    b = d[p:p + size]
+    at = 0
+    while at + 8 <= len(b):
+        n, mid = struct.unpack_from(">IH", b, at)
+        if n < 40:
+            return None
+        if mid == sid:
+            first = struct.unpack_from(">I", b, at + 8)[0]
+            ids, o = [], at + first
+            while struct.unpack_from(">H", b, o)[0] != 0xFFFF:
+                ids.append(struct.unpack_from(">H", b, o)[0] & 0x7FFF)
+                o += 2
+            return ids
+        at += n
+    return None
+
+
+def needs(d, g, song):
+    """Ids of the samples a song can play: those of the macros of its setup; all of the group when unknown."""
+    ids = setup(d, g, song[2])
+    M = macros(d, g)
+    if ids is None:
+        return None
+    out = set()
+    for m in ids:
+        body = M.get(m, b"")
+        for i in range(0, len(body) - 7, 8):
+            w0 = struct.unpack_from(">I", body, i)[0]
+            if w0 & 255 == 0x10:  # START_SAMPLE
+                out.add(w0 >> 8 & 0xFFFF)
+    return out
+
+
+def resample(p, rate, cap):
+    """Linear resampling down to at most cap Hz; returns (samples, new rate)."""
+    if rate <= cap:
+        return p, rate
+    n = len(p) * cap // rate
+    out = []
+    for i in range(n):
+        x = i * rate / cap
+        k = int(x)
+        f = x - k
+        out.append(int(p[k] + (p[min(k + 1, len(p) - 1)] - p[k]) * f))
+    return out, cap
+
+
+def aica(p):
+    """16 bit samples to Yamaha AICA ADPCM (4 bits each, KOS's wav2adpcm), padded to a multiple of 4 samples."""
+    p = p + [0] * (-len(p) % 4)
+    with tempfile.TemporaryDirectory() as t:
+        a, b = os.path.join(t, "a.wav"), os.path.join(t, "b.wav")
+        with wave.open(a, "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(22050)
+            w.writeframes(struct.pack("<%dh" % len(p), *p))
+        subprocess.run([WAV2ADPCM, "-t", a, b], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(b, "rb") as f:
+            data = f.read()
+    return data[data.index(b"data") + 8:]
+
+
+def export(d, group, out, cap=22050):
+    """A bank for the console: u32 count, then per sample u16 id, u16 rate, u32 loop start, u32 loop end
+    (in the new samples; end 0 = no loop), u32 bytes, and the AICA ADPCM."""
+    g = groups(d)[group]
+    parts = []
+    for e in entries(d, g):
+        p = pcm(d, g, e)
+        if p is None:
+            continue
+        q, rate = resample(p, e["rate"], cap)
+        k = len(q) / max(1, len(p))
+        start, length = e["loop"]
+        end = int((start + length) * k) if length else 0
+        data = aica(q)
+        parts.append(struct.pack("<HHIII", e["id"], rate, int(start * k), end, len(data)) + data)
+    with open(out, "wb") as f:
+        f.write(struct.pack("<I", len(parts)) + b"".join(parts))
+    return sum(map(len, parts))
+
+
 def main(source):
     with open(os.path.join(source, "audio", "data"), "rb") as f:
         d = f.read()
+    if len(sys.argv) > 3:
+        print("%d bytes" % export(d, int(sys.argv[2]), sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 22050))
+        return
+    if len(sys.argv) > 2:
+        g = groups(d)[int(sys.argv[2])]
+        for e in entries(d, g):
+            p = pcm(d, g, e)
+            if p is None:
+                print("sample %04x: format %d, %d samples" % (e["id"], e["format"], e["count"]))
+                continue
+            rough = sum(abs(a - b) for a, b in zip(p, p[1:])) / max(1, sum(abs(a) for a in p))
+            print("sample %04x: %6d at %7d, %5d Hz, fmt %d, loop %s, roughness %.2f" % (
+                e["id"], e["count"], e["offset"], e["rate"], e["format"], e["loop"], rough))
+        return
     for i, g in enumerate(groups(d)):
         print("group %2d: pool %d B, sdir %d B, samples %d KB%s" % (
             i, g["pool"][1], g["sdir"][1], g["samples"][1] // 1024, ", %d songs" % len(g["songs"]) if g["songs"] else ""))
@@ -55,6 +216,6 @@ def main(source):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3, 4, 5):
         sys.exit(__doc__)
     main(sys.argv[1])

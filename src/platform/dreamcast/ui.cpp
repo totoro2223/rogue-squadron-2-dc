@@ -320,3 +320,47 @@ float ui_game_text(float x, float y, uint32_t argb, float scale, const char* fmt
     }
     return x;
 }
+
+static float loading_shown = -1;
+
+void ui_loading_end(void) {
+    loading_shown = -1;
+}
+
+void ui_loading(float progress, const char* what) {
+    // reaches the asked progress in a few frames, so the bar slides instead of jumping
+    if (loading_shown < 0) loading_shown = 0;
+    const float to = progress < 0 ? 0 : progress > 1 ? 1 : progress;
+    for (int i = 0; i < 6; i++) {
+        loading_shown += (to - loading_shown) * 0.3f + 0.002f;
+        if (loading_shown > to) loading_shown = to;
+        const float now = (float)(timer_ms_gettime64() % 100000) * 0.06f;  // animation phase, in frames
+        pvr_wait_ready();
+        pvr_scene_begin();
+        pvr_list_begin(PVR_LIST_OP_POLY);
+        ui_begin(false);
+        ui_box(0, 0, 640, 480, 0xFF05080F);
+        pvr_list_finish();
+        pvr_list_begin(PVR_LIST_TR_POLY);
+        ui_begin(true);
+        const float x0 = 120, x1 = 520, y0 = 330, y1 = 354;
+        const char* title = "CARGANDO";
+        ui_game_text(320 - ui_game_width(1.1f, title) / 2, 250, 0xFFFFFFFF, 1.1f, "%s", title);
+        if (what && *what) ui_game_text(320 - ui_game_width(0.6f, what) / 2, 296, 0xFFA0B0C8, 0.6f, "%s", what);
+        ui_box(x0 - 4, y0 - 4, x1 + 4, y1 + 4, 0xFF5A6A88);
+        ui_box(x0, y0, x1, y1, 0xFF0A1020);
+        const float w = (x1 - x0) * loading_shown;
+        if (w > 0) {
+            ui_box(x0, y0, x0 + w, y1, 0xFFC08010);
+            ui_box(x0, y0, x0 + w, y0 + 8, 0xFFE8B040);
+            // a shine that crosses the filled part
+            const float s = fmodf(now * 5, w + 60) - 30;
+            const float a = fmaxf(x0, x0 + s), b = fminf(x0 + w, x0 + s + 30);
+            if (b > a) ui_box(a, y0, b, y1, 0x60FFFFFF);
+        }
+        ui_game_text(320 - 20, y1 + 14, 0xFFC0C8D0, 0.6f, "%d%%", (int)(loading_shown * 100 + 0.5f));
+        pvr_list_finish();
+        pvr_scene_finish();
+        if (loading_shown >= to) break;
+    }
+}

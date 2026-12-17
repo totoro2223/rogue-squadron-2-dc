@@ -18,6 +18,7 @@ import zlib
 PVRTEX = os.environ.get("PVRTEX", r"D:\DreamSDK\opt\toolchains\dc\kos\utils\pvrtex\pvrtex.exe")
 CACHE = os.path.join(tempfile.gettempdir(), "r2dc_vq")
 FLAG = 0x8000  # in the width of a texture of a level or craft file: it is VQ
+MIPS = 0x4000  # ... and it carries mipmaps (all textures made here do)
 
 
 def png(width, height, rgb):
@@ -44,9 +45,14 @@ def square(width, height, rgb):
     return side, bytes(out)
 
 
+def size(side):
+    """Bytes of a mipmapped VQ texture: codebook, a byte per 2x2 texels of every level, one more for 1x1."""
+    return 2048 + sum((s * s) // 4 for s in (side >> i for i in range(side.bit_length() - 1))) + 1
+
+
 def encode(width, height, rgb):
     side, rgb = square(width, height, rgb)
-    key = hashlib.sha1(struct.pack("<2I", width, height) + rgb).hexdigest()
+    key = hashlib.sha1(b"m" + struct.pack("<2I", width, height) + rgb).hexdigest()
     cached = os.path.join(CACHE, key)
     if os.path.exists(cached):
         with open(cached, "rb") as f:
@@ -55,13 +61,13 @@ def encode(width, height, rgb):
     src, dst = cached + ".png", cached + ".pvr"
     with open(src, "wb") as f:
         f.write(png(side, side, rgb))
-    subprocess.run([PVRTEX, "-i", src, "-o", dst, "-f", "RGB565", "-c"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run([PVRTEX, "-i", src, "-o", dst, "-f", "RGB565", "-c", "-m"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     with open(dst, "rb") as f:
         pvr = f.read()
     os.remove(src), os.remove(dst)
     start = pvr.index(b"PVRT") + 16  # PVRT, u32 size, then 8 bytes of format and size
     data = pvr[start:]
-    assert len(data) == 2048 + side * side // 4, (len(data), side)
+    assert len(data) == size(side), (len(data), side)
     with open(cached, "wb") as f:
         f.write(data)
     return side, data
@@ -70,7 +76,7 @@ def encode(width, height, rgb):
 def test():
     ramp = b"".join(bytes((x * 4, y * 4, 128)) for y in range(64) for x in range(64))
     side, data = encode(64, 64, ramp)
-    assert side == 64 and len(data) == 2048 + 64 * 64 // 4
+    assert side == 64 and len(data) == size(64) == 3414
     assert square(2, 1, bytes(6)) == (2, bytes(12))
     print("ok")
 

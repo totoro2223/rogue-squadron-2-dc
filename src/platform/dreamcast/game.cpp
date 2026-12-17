@@ -161,6 +161,8 @@ static bool is_trench(int column, int row) {
     return models[tiles[row * grid_w + column] & 63 & (TILES - 1)].low < -40;
 }
 
+static const char* loading_label;
+
 static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look) {
     struct { char magic[4]; uint32_t textures, models, width, depth; float x, z, cell; uint32_t things; } head;
     if (end - p < (int)sizeof(head)) return false;
@@ -172,14 +174,21 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
         return false;
 
     uint16_t sizes[128][2];
-    bool vq[128];  // the width carries 0x8000 when the texture is VQ: codebook (2 KB) and one byte per 2x2 texels
+    bool vq[128], mips[128];  // the width carries 0x8000 when the texture is VQ: codebook (2 KB) and one byte per 2x2 texels
     for (uint32_t i = 0; i < head.textures; i++) {
+        ui_loading(0.35f + 0.4f * i / head.textures, loading_label);
         if (end - p < 4) return false;
         memcpy(sizes[i], p, 4);
         p += 4;
         vq[i] = sizes[i][0] & 0x8000;
-        sizes[i][0] &= 0x7FFF;
-        size_t bytes = vq[i] ? 2048 + sizes[i][0] * sizes[i][1] / 4 : sizes[i][0] * sizes[i][1] * 2;
+        mips[i] = sizes[i][0] & 0x4000;  // a byte per 2x2 texels of every level, then one for 1x1
+        sizes[i][0] &= 0x3FFF;
+        size_t bytes = sizes[i][0] * sizes[i][1] * 2;
+        if (vq[i]) {
+            bytes = 2048 + 1;
+            for (int s = sizes[i][0]; s >= 2; s >>= 1) bytes += mips[i] ? s * s / 4 : 0;
+            if (!mips[i]) bytes = 2048 + sizes[i][0] * sizes[i][1] / 4;
+        }
         if (!bytes || bytes > (size_t)(end - p)) return false;
         pvr_ptr_t texture = pvr_mem_malloc(bytes);
         if (!texture) return false;
@@ -189,6 +198,7 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
         p += bytes;
     }
     for (int m = 0; m < (int)head.models; m++) {
+        if (m % 8 == 0) ui_loading(0.75f + 0.2f * m / head.models, loading_label);
         uint32_t count;
         if (end - p < 4) return false;
         memcpy(&count, p, 4);
@@ -212,6 +222,7 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
                                  PVR_TXRFMT_RGB565 | PVR_TXRFMT_TWIDDLED | (vq[batch.texture] ? PVR_TXRFMT_VQ_ENABLE : 0),
                                  sizes[batch.texture][0], sizes[batch.texture][1],
                                  textures[batch.texture], PVR_FILTER_BILINEAR);
+            if (batch.texture >= 0 && mips[batch.texture]) cxt.txr.mipmap = PVR_MIPMAP_ENABLE;
             cxt.gen.culling = PVR_CULLING_NONE;
             Batch& out = model.batches[model.count++];
             pvr_poly_compile(&out.hdr, &cxt);
@@ -473,11 +484,18 @@ static bool load_phase(int number) {
     script.reset();
     script.where = world ? where_is : nullptr;  // the first mission's rules never asked
     script.health = world ? health_of : nullptr;
+    ui_loading(0.05f, loading_label);
     file_t f = fs_open(path, O_RDONLY);
     if (f < 0) return false;
     size_t size = fs_total(f);
     file = size < 6 * 1024 * 1024 ? (uint8_t*)memalign(32, size) : nullptr;
-    bool ok = file && fs_read(f, file, size) == (ssize_t)size;
+    bool ok = file != nullptr;
+    for (size_t done = 0; ok && done < size;) {  // in pieces, so the bar moves while the disc reads
+        const size_t piece = size - done < 262144 ? size - done : 262144;
+        ok = fs_read(f, file + done, piece) == (ssize_t)piece;
+        done += piece;
+        ui_loading(0.05f + 0.3f * done / size, loading_label);
+    }
     fs_close(f);
     if (!ok || !parse(file, file + size, look)) {
         printf("red_two_dc: %s FAILED\n", path);
@@ -497,6 +515,8 @@ static bool load_phase(int number) {
     start_flights();
     static const char* orders[3] = {"DESTRUYE LAS TORRES DEFLECTORAS", "DERRIBA LAS ESCUADRILLAS",
                                     "TORPEDO (X) AL FINAL DE LA TRINCHERA"};
+    ui_loading(1.0f, loading_label);
+    ui_loading_end();
     ship_model = world ? WORLD_SHIP : M_SHIP;
     far_z = world && !relief && !grid_w ? SPACE_FAR_Z : FAR_Z;
     if (!world) {
@@ -1337,7 +1357,8 @@ static void hud(void) {
     if (debug_on) debug_overlay();
 }
 
-bool game_start(const char* path, int first_phase, bool autoplay) {
+bool game_start(const char* path, int first_phase, bool autoplay, const char* label) {
+    loading_label = label;
     pvr_poly_cxt_t cxt;
     pvr_poly_cxt_col(&cxt, PVR_LIST_OP_POLY);
     cxt.gen.culling = PVR_CULLING_NONE;

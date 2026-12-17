@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "game.h"
+#include "music.h"
 #include "ui.h"
 
 #define DIR_PATH "/cd/ships"
@@ -126,14 +127,20 @@ static bool parse_ship(Ship* ship, const uint8_t* p, const uint8_t* end) {
     ship->radius = head.radius;
 
     uint16_t sizes[MAX_BATCHES][2];
-    bool vq[MAX_BATCHES];  // 0x8000 in the width: VQ, a 2 KB codebook and a byte per 2x2 texels
+    bool vq[MAX_BATCHES], mips[MAX_BATCHES];  // 0x8000 in the width: VQ, a 2 KB codebook and a byte per 2x2 texels
     for (uint32_t i = 0; i < head.textures; i++) {
         if (end - p < 4) return false;
         memcpy(sizes[i], p, 4);
         p += 4;
         vq[i] = sizes[i][0] & 0x8000;
-        sizes[i][0] &= 0x7FFF;
-        size_t bytes = vq[i] ? 2048 + sizes[i][0] * sizes[i][1] / 4 : sizes[i][0] * sizes[i][1] * 2;
+        mips[i] = sizes[i][0] & 0x4000;  // a byte per 2x2 texels of every level, then one for 1x1
+        sizes[i][0] &= 0x3FFF;
+        size_t bytes = sizes[i][0] * sizes[i][1] * 2;
+        if (vq[i]) {
+            bytes = 2048 + 1;
+            for (int s = sizes[i][0]; s >= 2; s >>= 1) bytes += mips[i] ? s * s / 4 : 0;
+            if (!mips[i]) bytes = 2048 + sizes[i][0] * sizes[i][1] / 4;
+        }
         if (!bytes || bytes > (size_t)(end - p)) return false;
         pvr_ptr_t texture = pvr_mem_malloc(bytes);
         if (!texture) return false;
@@ -157,6 +164,7 @@ static bool parse_ship(Ship* ship, const uint8_t* p, const uint8_t* end) {
             pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_TWIDDLED | (vq[batch.texture] ? PVR_TXRFMT_VQ_ENABLE : 0),
                              sizes[batch.texture][0], sizes[batch.texture][1],
                              ship->textures[batch.texture], PVR_FILTER_BILINEAR);
+        if (batch.texture >= 0 && mips[batch.texture]) cxt.txr.mipmap = PVR_MIPMAP_ENABLE;
         cxt.gen.culling = PVR_CULLING_NONE;
         Batch& out = ship->batches[ship->batch_count++];
         pvr_poly_compile(&out.hdr, &cxt);
@@ -365,11 +373,27 @@ static void ease(float* v, float to, float k) {
     *v += (to - *v) * k;
 }
 
+// What a screen needs from the disc, before its frame starts (a loading screen shows meanwhile).
+static void preload(bool picture, Scene scene) {
+    if (picture && !title_tried) {
+        ui_loading(0.1f, "");
+        title_art = ui_title_load(), title_tried = true;
+    } else if (!picture && scene != S_ROOM && !symbol_tried) {
+        ui_loading(0.1f, "");
+        load_ship("rebelSymbol.r2m", &symbol), symbol_tried = true;
+    } else if (!picture && scene == S_ROOM && !room_tried) {
+        ui_loading(0.1f, "SALA DE BRIEFING");
+        load_ship("rbrTable.r2m", &room_table);
+        ui_loading(0.6f, "SALA DE BRIEFING");
+        load_ship("rbrCenter.r2m", &room_center), room_tried = true;
+        ui_loading(1.0f, "SALA DE BRIEFING");
+    } else {
+        return;
+    }
+    ui_loading_end();
+}
+
 static void backdrop(unsigned frame, bool picture, Scene scene = S_SYMBOL) {
-    if (picture && !title_tried) title_art = ui_title_load(), title_tried = true;
-    if (!picture && scene != S_ROOM && !symbol_tried) load_ship("rebelSymbol.r2m", &symbol), symbol_tried = true;
-    if (!picture && scene == S_ROOM && !room_tried)
-        load_ship("rbrTable.r2m", &room_table), load_ship("rbrCenter.r2m", &room_center), room_tried = true;
     if ((int)scene != scene_seen) {  // arriving: the screen's own animation starts now
         scene_seen = scene;
         scene_start = frame;
@@ -486,6 +510,7 @@ static void row(float x, float y, bool chosen, Sprite art, const char* text) {
 
 // The game's title picture with START and OPTIONS where its screen puts them.
 static void draw_splash(int selected, unsigned frame) {
+    preload(true, S_SYMBOL);
     pvr_wait_ready();
     pvr_scene_begin();
     backdrop(frame, true);
@@ -512,6 +537,7 @@ static void draw_splash(int selected, unsigned frame) {
 }
 
 static void draw_main(int selected, unsigned frame) {
+    preload(false, S_SYMBOL);
     pvr_wait_ready();
     pvr_scene_begin();
     backdrop(frame, false, S_SYMBOL);
@@ -534,6 +560,7 @@ static uint64_t notice_until;
 
 // The options screen of the game: its title and its seven entries where its scene places them.
 static void draw_options(int selected, unsigned frame) {
+    preload(false, S_OPTIONS);
     pvr_wait_ready();
     pvr_scene_begin();
     backdrop(frame, false, S_OPTIONS);
@@ -567,6 +594,7 @@ static void draw_options(int selected, unsigned frame) {
 }
 
 static void draw_menu(int selected, unsigned frame) {
+    preload(false, S_ROOM);
     pvr_wait_ready();
     pvr_scene_begin();
     backdrop(frame, false, S_ROOM);
@@ -623,6 +651,7 @@ int main(void) {
     params.opb_overflow_count = 4;
     pvr_init(&params);
     ui_init();
+    music_init();
     load_menu();
     load_anim();
     mpos("symbol", &sym_x, &sym_y, 500, 250);
@@ -650,6 +679,7 @@ int main(void) {
     if (pick == -2) mode = TITLE;
     if (pick == -3) mode = OPTIONS;
     if (pick == -4) mode = MENU;
+    char mission_song[8] = "t00", song[8] = "";
     for (unsigned frame = 0;; frame++) {
         maple_device_t* pad = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
         cont_state_t* st = pad ? (cont_state_t*)maple_dev_status(pad) : nullptr;
@@ -659,6 +689,15 @@ int main(void) {
             held = st->buttons;
         }
         const uint64_t now = timer_ms_gettime64();
+        const char* wanted = mode == MISSION ? mission_song : "menu";
+        if (strcmp(wanted, song)) {  // the screen's music: samples go to sound RAM
+            snprintf(song, sizeof(song), "%s", wanted);
+            ui_loading(0.3f, "MUSICA");
+            music_play(song);
+            ui_loading(1.0f, "MUSICA");
+            ui_loading_end();
+        }
+        music_update();
         if (fade_dir > 0 && (fade += 0.12f) >= 1) {  // black: the next screen takes over
             fade = 1;
             fade_dir = -1;
@@ -688,7 +727,9 @@ int main(void) {
             loaded = -1;
             if (e.path && !e.path[0]) {
                 mode = VIEWER;
-            } else if (game_start(e.path, e.phase, autoplay)) {
+            } else if (game_start(e.path, e.phase, autoplay, e.label)) {
+                const char* slash = e.path ? strrchr(e.path, '/') : nullptr;
+                snprintf(mission_song, sizeof(mission_song), "t%02d", slash ? atoi(slash + 2) % 11 : 0);  // lNN_PP
                 mode = MISSION;
                 printf("red_two_dc: entry %d, %s\n", selected, e.label);
             } else {
@@ -790,8 +831,12 @@ int main(void) {
             yaw += 0.01f;
             current = (frame / TOUR_FRAMES) % craft_count;
         }
+        preload(false, S_ROOM);
         if (current != loaded) {
+            ui_loading(0.2f, craft_label(names[craft[current]]));
             bool ok = load_ship(names[craft[current]], &ship);
+            ui_loading(1.0f, craft_label(names[craft[current]]));
+            ui_loading_end();
             printf("red_two_dc: %s %s, %d textures, %u KB video memory free\n", names[craft[current]],
                    ok ? "loaded" : "FAILED", ship.texture_count,
                    (unsigned)(pvr_mem_available() / 1024));

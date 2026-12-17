@@ -28,6 +28,11 @@ bool ui_title_load(void);
 void ui_title_draw(void);
 void ui_title_free(void);
 
+// A whole frame of the loading screen: the bar follows progress (0 to 1) a step at a time, with a
+// moving shine, so it keeps moving whatever the pace of the loading. ui_loading_end() ends it.
+void ui_loading(float progress, const char* what);
+void ui_loading_end(void);
+
 // Text in the game's own typeface (font.r2f): scale 1 is a 24 pixel line.
 // ASCII and Latin-1 are there. Falls back to the BIOS font without the file.
 float ui_game_text(float x, float y, uint32_t argb, float scale, const char* fmt, ...)

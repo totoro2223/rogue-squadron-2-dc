@@ -47,7 +47,7 @@ def texel_data(width, height, image):
     or the codebook and indices of a VQ texture (made square)."""
     if min(width, height) >= VQ_FROM:
         side, data = vq.encode(width, height, image)
-        return struct.pack("<2H", side | vq.FLAG, side) + data
+        return struct.pack("<2H", side | vq.FLAG | vq.MIPS, side) + data
     return struct.pack("<2H", width, height) + rgb565(image)
 
 
