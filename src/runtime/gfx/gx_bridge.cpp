@@ -840,8 +840,16 @@ void dumpCommand(const u8* p, u32 len) {
         const u32 n = be16(p + 1), vs = n ? (len - 3) / n : 0;
         fprintf(s_dump, "DRAW prim %02X fmt %u count %u vsize %u vcd %08X/%08X vat %08X %08X %08X:", op & 0xF8, op & 7, n,
                 vs, s_vcdLo, s_vcdHi, s_vatA[op & 7], s_vatB[op & 7], s_vatC[op & 7]);
-        for (u32 i = 3; i < len && i < 3 + 4 * vs && i < 67; i++) fprintf(s_dump, " %02X", p[i]);
+        // R2_GX_DUMP_FULL=1: every vertex and every array's address, for offline mesh extraction
+        // (read the arrays from an R2_MEM_DUMP of the same scene).
+        static const bool full = getenv("R2_GX_DUMP_FULL") != nullptr;
+        for (u32 i = 3; i < len && (full || (i < 3 + 4 * vs && i < 67)); i++) fprintf(s_dump, " %02X", p[i]);
         fputc('\n', s_dump);
+        if (full) {
+            fprintf(s_dump, "  ARRAYS");  // 0 pos, 1 normal, 2-3 colour, 4-11 texcoord
+            for (u32 a = 0; a < 12; a++) fprintf(s_dump, " %08X/%u", s_arrays[a].base, s_arrays[a].stride);
+            fputc('\n', s_dump);
+        }
         // Indexed positions: the array and the raw data behind the first indices (offline decoding).
         const u32 posType = (s_vcdLo >> 9) & 3;
         if (posType >= 2 && n && vs) {
