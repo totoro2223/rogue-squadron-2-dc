@@ -5,7 +5,7 @@ Unlike level.py (the first mission, with its rules) nothing of the level's scrip
 is read: what can be shot down is decided by the class of each object.
 
 Usage:
-  python tools/dreamcast/world.py <extracted dir> <out dir>    every level
+  python tools/dreamcast/world.py <extracted dir> <out dir> [lNN ...]    every level, or those named
   python tools/dreamcast/world.py --test
 
 Format: level.py's R2L2 header, textures, models, tile bytes, objects (with the
@@ -30,6 +30,7 @@ PLAYER = 2 * TILES
 MAX_MODELS = 160
 MAX_TEXTURES = 127
 NEAR_VERTICES, FAR_VERTICES = 900, 90
+PLAYER_VERTICES = 1000
 # level, pack, phase files
 LEVELS = [(0, 0, "01"), (2, 0, "01 02"), (3, 0, "01"), (4, 1, "01 02"), (5, 1, "01"), (6, 1, "01"),
           (7, 1, "01"), (8, 2, "01 02"), (9, 2, "01 02"), (10, 2, "01 02"), (11, 2, "01"), (12, 3, "01"),
@@ -48,6 +49,68 @@ BEAST = {0x85}  # womp rats: the only thing to shoot at over Tatooine
 GUNS = {0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x34, 0x38, 0x3F, 0x40, 0x41, 0x44, 0x49, 0x56, 0x57, 0x5A, 0x62,
         0x9B, 0x9C, 0x9D}
 TARGETS = {0x28, 0x2A, 0x2B, 0x35, 0x36, 0x3A, 0x3B, 0x3E, 0x43, 0x4A, 0x58, 0x5B, 0x6A, 0x8D, 0x9F}
+
+
+ASLEEP = 0x80  # in the ships byte of a flight: it waits for a rule to start it
+WINS = 1 << 31  # in the rule count: the level's own rules say when it is won
+KNOWN = {0x10, 0x11, 0x12, 0x13, 0x14}  # conditions script.cpp can tell
+
+
+def walk(rule):
+    """[(is condition, opcode, arg, value word)] of a rule."""
+    out, p = [], 8
+    for i in range(rule[1] + rule[2]):
+        value = struct.unpack_from(">I", rule, p + 4)[0] if rule[p + 1] > 1 else 0
+        out.append((i < rule[1], rule[p], rule[p + 2] << 8 | rule[p + 3], value))
+        p += 4 * rule[p + 1]
+    return out
+
+
+def written(rules):
+    """(bits, counters, timers) that some rule of the list sets: the others are the game's own."""
+    bits, counters, timers = set(), set(), set()
+    for rule in rules:
+        for cond, op, arg, value in walk(rule):
+            if cond:
+                continue
+            if op == 0x54:
+                bits.add(arg & 255)
+            elif op == 0x50:
+                counters.add(arg & 255)
+            elif op == 0x51:
+                counters.add(value >> 16 & 255)
+            elif op == 0x4D:
+                timers.add(arg & 255)
+    return bits, counters, timers
+
+
+def sure(rule, known):
+    """Whether script.cpp can tell if all of the rule's conditions hold: it knows the
+    kind, and whatever it looks at is something the level's own rules write."""
+    bits, counters, timers = known
+    for cond, op, arg, value in walk(rule):
+        if not cond:
+            continue
+        if op not in KNOWN:
+            return False
+        if op == 0x14 and arg >> 8 not in bits or op == 0x11 and arg >> 8 not in timers:
+            return False
+        if op == 0x13 and arg >> 8 not in counters:
+            return False
+        if op == 0x12 and (arg >> 8 not in counters or value >> 24 not in counters):
+            return False
+    return True
+
+
+def started(rule, known):
+    """Ids of the flights this rule starts, if the game can tell when it does."""
+    return {arg for cond, op, arg, value in walk(rule) if not cond and op == 0x41 and value >> 16} \
+        if sure(rule, known) else set()
+
+
+def decides(rule, known):
+    """A rule that wins the level (end of the mission, no reason of failure)."""
+    return sure(rule, known) and any(op == 0x2F and not arg >> 8 for cond, op, arg, _ in walk(rule) if not cond)
 
 
 def records(data, sections):
@@ -92,19 +155,22 @@ def reduced(batches, budget):
     return best
 
 
-def place(recs, known, imperial_player):
-    """([(word, x, y, z, yaw)], [(name, x, y, z, yaw)] scenery, [spline ids])"""
+def place(recs, known, imperial_player, called=None):
+    """(things, scenery, loose): things are (kind, model, ships, x, y, z, yaw, path, id, rules,
+    unit rules); loose are the rules of objects that cannot be destroyed (global ones)."""
+    called = called or {}
     enemies, friends = (REBEL, IMPERIAL) if imperial_player else (IMPERIAL, REBEL)
     by_id = {ident: (cls, data) for cls, ident, data in recs}
     templates = {struct.unpack_from(">I", d, 0xE0)[0] for c, _, d in recs if c == level.FLOCK and len(d) >= 0xE8}
-    things, scenery, paths, names = [], [], [], {}
+    things, scenery, loose = [], [], []
     for cls, ident, data in recs:
         if len(data) < 0x24 or ident in templates:
             continue
         x, y, z, _, yaw = struct.unpack_from(">5f", data, 16)
         yaw = math.radians(yaw)
+        own = level.rules(data, 0x40, len(data))
         if cls == 7:
-            things.append((START, None, 0, x, y, z, yaw, None))
+            things.append((START, None, 0, x, y, z, yaw, None, ident, own, []))
         elif cls == level.FLOCK and len(data) >= 0xE8:
             kind_id, ships = struct.unpack_from(">2I", data, 0xE0)
             craft, unit = by_id.get(kind_id, (None, b""))
@@ -113,23 +179,26 @@ def place(recs, known, imperial_player):
             model = named(unit, known) or known.get((IMPERIAL.get(craft) or REBEL.get(craft) or "").lower())
             if not model or not ships:
                 continue
+            per_ship = level.rules(unit, 0x40, len(unit))
             if craft in enemies:
-                things.append((FLIGHT, model, ships, x, y, z, yaw, path))
+                things.append((FLIGHT, model, ships, x, y, z, yaw, path, ident, own, per_ship))
             elif craft in friends:
-                things.append((GROUP, model, ships, x, y, z, 0, path))  # the yaw field: craft 0, an ally
+                things.append((GROUP, model, ships, x, y, z, 0, path, ident, own, per_ship))  # yaw: craft 0, an ally
             elif craft in BEAST:
                 for k in range(ships):
                     things.append((TARGET, model, 0, x + 14 * math.cos(k * 2.4) * (k % 3 + 1), y,
-                                   z + 14 * math.sin(k * 2.4) * (k % 3 + 1), k * 2.4, None))
+                                   z + 14 * math.sin(k * 2.4) * (k % 3 + 1), k * 2.4, None, -1, [], []))
         elif cls not in IMPERIAL and cls not in REBEL:
             model = named(data, known)
-            if not model:
-                continue
-            if cls in GUNS or cls in TARGETS:
-                things.append((SHOOTER if cls in GUNS else TARGET, model, 0, x, y, z, yaw, None))
+            enemy = called.get(ident, "").startswith("nme")  # the level's own name for what is hostile
+            if model and (cls in GUNS or cls in TARGETS or enemy):
+                things.append((SHOOTER if cls in GUNS else TARGET, model, 0, x, y, z, yaw, None, ident, own, []))
             else:
-                scenery.append((model, x, y, z, yaw))
-    return things, scenery
+                if model:
+                    scenery.append((model, x, y, z, yaw))
+                # a trigger, a radar, a friend: what it checks runs every frame; path marks do their own
+                loose += [r for r in own if r[1] and cls not in (0x1A, 0x1B, 0x1C)]
+    return things, scenery, loose
 
 
 def shifted(heights, width, depth, dx, dz):
@@ -183,9 +252,9 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
                 models[lod * TILES + n] = fetch("%04d_%d" % (n, lod), (None, "00"))
     own = fetch(known.get("tievader" if imperial_player else "xwing_wm", ""), ("00", "02", None))
     own = own or fetch("XWing_wm", ("xw",))  # not every level carries it
-    models.append(level.simplify(own, .35))  # as in the first mission
+    models.append(reduced(own, PLAYER_VERTICES))  # seen from behind, 22 m away
 
-    things, scenery = place(records(phase, here), known, imperial_player)
+    things, scenery, loose = place(records(phase, here), known, imperial_player, level.names(phase, here))
     splines = dict(level.splines(phase, here))
     # the level's own list is longer than we can hold: the most used models first
     count = {}
@@ -204,8 +273,21 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
         models.append(reduced(found, NEAR_VERTICES // 6 if crowd else NEAR_VERTICES))
         models.append(reduced(found, FAR_VERTICES // 4 if crowd else FAR_VERTICES))
 
-    paths, placed = [], []
-    for kind, model, ships, x, y, z, yaw, spline in things:
+    # flights that a rule starts later wait until it does; if what starts them is something this
+    # port cannot tell (a distance, the player's state) they fly from the beginning
+    every = [r for t in things for r in (t[9] if t[0] != GROUP else []) + t[10]] + loose
+    while True:  # only rules whose conditions can be told count, and so do only their writes
+        known = written(every)
+        left = [r for r in every if sure(r, known)]
+        if len(left) == len(every):
+            break
+        every = left
+    starts = set()
+    for r in every:
+        starts |= started(r, known)
+
+    paths, placed, ids, script = [], [], [], []
+    for kind, model, ships, x, y, z, yaw, spline, ident, own, per_ship in things:
         if model and model not in index:
             continue
         path = 0
@@ -215,7 +297,18 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
             path = paths.index(spline) + 1 if spline in paths else 0
         if kind == GROUP and not path:
             continue  # an ally only flies a path
-        placed.append((kind | ships << 8 | path << 16 | index.get(model, 0) << 24, x, y, z, yaw))
+        asleep = kind == FLIGHT and ident in starts
+        here_at = len(placed)
+        placed.append((kind | (ships | ASLEEP * asleep) << 8 | path << 16 | index.get(model, 0) << 24, x, y, z, yaw))
+        ids.append(ident & 0xFFFF)
+        if kind == START:
+            script += [(level.GLOBAL, r) for r in own]  # the mission itself
+        elif kind in (FLIGHT, TARGET, SHOOTER):
+            script += [(here_at, r) for r in own]
+        if kind in (FLIGHT, GROUP):
+            script += [(level.UNIT_OF + here_at, r) for r in per_ship]
+    script += [(level.GLOBAL, r) for r in loose]
+    script = [(o, r) for o, r in script if any(r is q for q in every)]  # the rest could only misfire
     scenery = [(index[n], x, y, z, yaw) for n, x, y, z, yaw in scenery if n in index]
 
     # the textures of the models drawn most come first; past the limit, flat
@@ -231,7 +324,9 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
                      for s in strips for i, (p, n, uv) in enumerate(s)]
     body.append(tiles + bytes(-len(tiles) % 4))
     body += [struct.pack("<I4f", *o) for o in placed]
-    body.append(struct.pack("<I", 0))  # no rules
+    body.append(struct.pack("<%dH" % len(ids), *ids) + bytes(-2 * len(ids) % 4))
+    body.append(struct.pack("<I", len(script) | WINS * any(decides(r, known) for _, r in script)))
+    body += [struct.pack("<2I", owner, len(rule)) + rule + bytes(-len(rule) % 4) for owner, rule in script]
     body.append(struct.pack("<I", len(paths)))
     for ident in paths:
         points = splines[ident]
@@ -246,7 +341,7 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
         body.append(struct.pack("<2I3f", 0, 0, 0, 0, 0))
     head = struct.pack("<4s4I3fI", b"R2L2", len(order), len(models), grid_w, grid_d,
                        origin_x, origin_z, size, len(placed))
-    enemies = sum((o[0] >> 8 & 255) if o[0] & 255 == FLIGHT else (o[0] & 255) in (TARGET, SHOOTER)
+    enemies = sum((o[0] >> 8 & 127) if o[0] & 255 == FLIGHT else (o[0] & 255) in (TARGET, SHOOTER)
                   for o in placed)
     ground = "relief" if field else "tiles" if tiles else "space"
     return head + b"".join(body), f"{ground}, {len(models)} models, {enemies} enemies, {len(scenery)} scenery"
@@ -279,9 +374,14 @@ def test():
     tie = record(0x23)
     recs = [(7, 1, record(7)), (0x30, 2, bytes(turret)), (0x23, 3, bytes(tie)),
             (level.FLOCK, 4, bytes(record(level.FLOCK, x84=9, xe0=3, xe4=2)))]
-    things, scenery = place(recs, {"gun_a": "gun_a", "tieai": "tieAI"}, False)
+    things, scenery, loose = place(recs, {"gun_a": "gun_a", "tieai": "tieAI"}, False)
     assert [(t[0], t[1], t[2], t[7]) for t in things] == [
         (START, None, 0, None), (SHOOTER, "gun_a", 0, None), (FLIGHT, "tieAI", 2, 9)] and not scenery
+    win = bytes([1, 1, 1, 0, 0, 3, 0, 0, 0x11, 1, 2, 1, 0x2F, 1, 0, 0])  # timer 2 over: won
+    none, timers = (set(), set(), set()), (set(), set(), {2})
+    assert decides(win, timers) and not decides(win, none) and not decides(win[:12] + bytes([0x2F, 1, 1, 0]), timers)
+    wake = bytes([1, 1, 1, 0, 0, 3, 0, 0, 0x14, 1, 0, 1, 0x41, 2, 0, 9, 0, 1, 0, 0])
+    assert started(wake, ({0}, set(), set())) == {9} and not started(wake[:8] + bytes([0x0F]) + wake[9:], none)
     # 3x3 points of period 2, moved one cell in x
     assert shifted(bytes([1, 2, 1, 3, 4, 3, 1, 2, 1]), 3, 3, 1, 0) == bytes([2, 1, 2, 4, 3, 4, 2, 1, 2])
     print("ok")
@@ -290,7 +390,7 @@ def test():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--test"]:
         test()
-    elif len(sys.argv) == 3:
+    elif len(sys.argv) >= 3:
         root, out = os.path.join(sys.argv[1], ".."), sys.argv[2]
         os.makedirs(out, exist_ok=True)
         donor = read(f"{root}/lvlPack00/l01/00")
@@ -299,8 +399,10 @@ if __name__ == "__main__":
             for phase in phases.split():
                 files = {None: read(f"{folder}/{phase}"), "00": read(f"{folder}/00"),
                          "02": read(f"{folder}/02") if phase != "02" else None, "xw": donor}
-                data, what = build(files, number == 16, RELIEF.get(number, (0, 0, 0.0)))
                 name = f"l{number:02d}_{phase}.r2l"
+                if sys.argv[3:] and not any(name.startswith(a) for a in sys.argv[3:]):
+                    continue  # only the levels named: "l05 l12"
+                data, what = build(files, number == 16, RELIEF.get(number, (0, 0, 0.0)))
                 with open(f"{out}/{name}", "wb") as f:
                     f.write(data)
                 print(f"{name}: {len(data) // 1024} KB, {what}")

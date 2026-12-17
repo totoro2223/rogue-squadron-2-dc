@@ -8,7 +8,7 @@
 #define SCRIPT_GLOBAL 0xFFFFFFFFu
 
 struct Script {
-    static const int MAX_RULES = 512, TIMERS = 64;
+    static const int MAX_RULES = 1024, TIMERS = 64;
     struct Rule {
         uint32_t owner;       // SCRIPT_GLOBAL, or whatever the loader chose
         const uint8_t* code;  // big-endian, as in the level file
@@ -21,6 +21,9 @@ struct Script {
     float timers[TIMERS];  // seconds left while running
     uint64_t running, expired;
     int result;  // 0 playing, 1 won, -1 lost
+    const Rule* ended_by;  // the rule that said so, for the log
+    uint16_t wake[64];  // ids of objects the rules started; the game empties it
+    int wakes;
 
     void reset();
     bool add(uint32_t owner, const uint8_t* code, size_t size);

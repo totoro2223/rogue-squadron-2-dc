@@ -67,7 +67,10 @@ void Script::run(Rule& rule) {
         const uint32_t value = p[1] > 1 ? be32(p + 4) : 0;
         switch (p[0]) {
             case 0x2f:  // end of the mission: no reason given means it was won
-                if (!result) result = arg ? -1 : 1;
+                if (!result) result = arg ? -1 : 1, ended_by = &rule;
+                break;
+            case 0x41:  // start a flight: its id; a value of 0 is not a start
+                if (value >> 16 && wakes < 64) wake[wakes++] = (uint16_t)arg;
                 break;
             case 0x4b: repeat = true; break;
             case 0x4d: {
@@ -122,7 +125,10 @@ int main() {
                                    0x54, 1, 1, 13};
     assert(s.add(SCRIPT_GLOBAL, init, sizeof(init)) && s.add(SCRIPT_GLOBAL, win, sizeof(win)));
     assert(s.add(7, died, sizeof(died)) && !s.add(7, died, sizeof(died) - 4));
+    static const uint8_t start[] = {1, 0, 1, 0, 0, 2, 0, 0, 0x41, 2, 0, 0x11, 0, 1, 0, 0};
+    assert(s.add(SCRIPT_GLOBAL, start, sizeof(start)));
     s.update(0.5f);
+    assert(s.wakes == 1 && s.wake[0] == 0x11);
     assert(s.vars[1] == 2 && !s.result);
     s.event(7);
     assert(s.vars[1] == 3 && s.bit(13));

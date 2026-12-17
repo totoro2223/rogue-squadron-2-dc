@@ -23,13 +23,36 @@ y `-Pick N` entra directo en la entrada N.
 ## Los demás niveles (versión básica)
 
 `world.py` arma cada nivel: relieve o mosaicos, los modelos que nombra la ficha
-de cada objeto, las naves con sus trayectorias y la decoración. De su guion no se
-lee nada: hay que derribar hasta 20 enemigos, y qué es enemigo, arma o
-decoración se decide por la clase del objeto. Los nombres del menú son nuestros.
+de cada objeto, las naves con sus trayectorias y la decoración. Qué es enemigo,
+arma o decoración se decide por la clase del objeto (y por el nombre `nme...` que
+le da el propio nivel). Los nombres del menú son nuestros.
 El relieve no está alineado con los objetos en el origen: el corrimiento de cada
 nivel (`RELIEF`) se ajustó con las alturas de lo que está apoyado en el suelo, y
 el campo se repite. Color plano por nivel, sin texturas de suelo. Los niveles
 13, 14 y 18 a 26 no tienen naves ni objetivo y no están.
+
+### Guion de cada nivel
+
+Cada objeto lleva sus reglas (`si condiciones, entonces acciones`) y `world.py`
+las empaqueta con su dueño: las del jugador son la misión, las de un blanco, un
+cañón o un vuelo corren cuando lo derriban, las de cada nave del vuelo corren por
+cada una que cae. `script.cpp` las ejecuta igual que en la primera misión:
+contadores, bits, temporizadores, victoria y derrota, y la acción `0x41` que
+arranca un vuelo por su número. Un vuelo que una regla arranca más tarde empieza
+dormido y aparece cuando la regla lo dice.
+
+Solo se empaqueta una regla si todas sus condiciones se pueden decidir: de un
+tipo que `script.cpp` entiende y sobre bits, contadores y temporizadores que
+alguna otra regla del nivel escribe (los demás los maneja el motor del juego y
+aquí valdrían siempre 0, con lo que daría derrotas falsas). Se repite hasta que
+no cambia, porque un bit que solo escribe una regla descartada tampoco cuenta.
+Un nivel cuyo guion tiene una regla de victoria decidible se gana por su guion;
+los otros ocho (`l02_01`, `l05_01`, `l06_01`, `l07_01`, `l10_01`, `l10_02`,
+`l12_01`, `l17_01`) siguen pidiendo derribar hasta 20 enemigos. En una regla,
+`2f` con 0 es victoria y con otro valor derrota (se verificó con la primera
+misión; en los demás niveles es lo que se supone). Sin implementar: condiciones de distancia y estado del jugador (`0x0f`,
+`0x0b`...), y las acciones de voces, cámaras, textos y formaciones.
+
 
 ## Primera misión
 

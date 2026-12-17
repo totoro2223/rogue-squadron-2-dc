@@ -8,6 +8,7 @@
 #include "spline.h"
 #include "terrain.h"
 
+#include <arch/timer.h>
 #include <malloc.h>
 #include <math.h>
 #include <stdio.h>
@@ -59,6 +60,7 @@ struct Thing {
     bool moving;
     int craft;  // of a CRAFT
     int model;  // of a world.py level: its near model, the next one is the far one
+    int id;     // of a world.py level: the number the rules call it by
 };
 
 struct Bolt {
@@ -113,6 +115,7 @@ static bool world, relief;  // a level without rules; ground with relief
 static const char* level_path;
 static float low_x, high_x, low_z, high_z, ceiling, far_z;
 static int goal, kills, ship_model;
+static bool by_script;  // a world.py level whose own rules say when it is won
 
 static int phase;
 static Script script;
@@ -218,7 +221,8 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
     for (uint32_t i = 0; i < head.things; i++, p += 20) {
         struct { uint32_t kind; float x, y, z, yaw; } in;
         memcpy(&in, p, 20);
-        const int ships = in.kind >> 8 & 255;
+        const int ships = in.kind >> 8 & 127;
+        const bool asleep = in.kind >> 15 & 1;  // a rule will start it
         const int path = (int)(in.kind >> 16 & 255) - 1;
         const int model = in.kind >> 24;
         in.kind &= 255;
@@ -230,17 +234,25 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
         if (t.kind == TURRET || t.kind == BARRIER || t.kind == PORT || t.kind == SHOOTER) t.hp = 2;
         if (t.kind == TOWER) t.hp = 14;
         if (t.kind == TARGET) t.hp = 4;
-        if (t.kind == FLIGHT || t.kind == GROUP) t.hp = ships;
+        if (t.kind == FLIGHT || t.kind == GROUP) t.hp = asleep ? -ships : ships;
         if (t.kind >= GROUP && t.kind <= LEAVE) t.craft = (int)in.yaw, t.yaw = in.yaw;  // not an angle there
         if (t.kind == TARGET || t.kind == SHOOTER) goal++;
-        if (t.kind == FLIGHT) goal += ships;
+        if (t.kind == FLIGHT && !asleep) goal += ships;
         things[thing_count++] = t;
     }
     goal = goal < GOAL ? goal : GOAL;
+    if (world) {
+        const size_t bytes = (2 * head.things + 3) & ~3u;
+        if ((size_t)(end - p) < bytes) return false;
+        for (uint32_t i = 0; i < head.things; i++) memcpy(&things[i].id, p + 2 * i, 2);
+        p += bytes;
+    }
     uint32_t rules;
     if (end - p < 4) return false;
     memcpy(&rules, p, 4);
     p += 4;
+    by_script = world && (rules >> 31);
+    rules &= 0x7FFFFFFFu;
     for (uint32_t i = 0; i < rules; i++) {
         struct { uint32_t owner, bytes; } rule;
         if (end - p < (int)sizeof(rule)) return false;
@@ -282,9 +294,9 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
         // flights the level places on the same spot would fly inside each other
         for (int j = 0; j < i; j++)
             if (things[j].kind == FLIGHT && things[j].path == path && fabsf(things[j].x - f.x) < 50) from += 0.2f;
-        for (int k = 0; k < f.hp && thing_count < MAX_THINGS; k++) {
+        for (int k = 0; k < abs(f.hp) && thing_count < MAX_THINGS; k++) {
             Thing& t = things[thing_count++];
-            t = {TIE, 2, f.x + (k & 1) * 30, f.y + (k >> 1) * 20, f.z + k * 15, f.yaw, 0, 1, i, path};
+            t = {TIE, f.hp < 0 ? -2 : 2, f.x + (k & 1) * 30, f.y + (k >> 1) * 20, f.z + k * 15, f.yaw, 0, 1, i, path};
             if (f.kind == GROUP) t.kind = CRAFT, t.craft = f.craft, t.flight = -1;
             t.model = f.model;
             if (path < 0) continue;
@@ -364,6 +376,20 @@ void game_free(void) {
 
 static void banner(const char* line, float seconds);
 
+// The flights that the rules have started since last time come in.
+static void start_flights(void) {
+    for (int n = 0; n < script.wakes; n++)
+        for (int i = 0; i < thing_count; i++) {
+            if (things[i].id != script.wake[n] || (things[i].kind != FLIGHT && things[i].kind != GROUP)
+                    || things[i].hp >= 0)
+                continue;
+            things[i].hp = -things[i].hp;
+            for (int k = 0; k < thing_count; k++)
+                if (things[k].flight == i && things[k].hp < 0) things[k].hp = -things[k].hp;
+        }
+    script.wakes = 0;
+}
+
 static bool load_phase(int number) {
     static const char* paths[3] = {"/cd/phase01.r2l", "/cd/phase02.r2l", "/cd/phase03.r2l"};
     static const TerrainLook looks[] = {
@@ -398,6 +424,7 @@ static bool load_phase(int number) {
     memset(bolts, 0, sizeof(bolts));
     memset(blasts, 0, sizeof(blasts));
     script.update(0);  // the level's own setup rules
+    start_flights();
     static const char* orders[3] = {"DESTRUYE LAS TORRES DEFLECTORAS", "DERRIBA LAS ESCUADRILLAS",
                                     "TORPEDO (X) AL FINAL DE LA TRINCHERA"};
     ship_model = world ? WORLD_SHIP : M_SHIP;
@@ -406,7 +433,8 @@ static bool load_phase(int number) {
         banner(orders[number], 5);
     } else {
         char line[48];
-        snprintf(line, sizeof(line), goal ? "DERRIBA %d ENEMIGOS" : "EXPLORA EL NIVEL", goal);
+        if (by_script) snprintf(line, sizeof(line), "CUMPLE LOS OBJETIVOS");
+        else snprintf(line, sizeof(line), goal ? "DERRIBA %d ENEMIGOS" : "EXPLORA EL NIVEL", goal);
         banner(line, 5);
     }
     printf("red_two_dc: %s, %d things, %d scenery, goal %d, %u KB video memory free\n", name, thing_count,
@@ -985,16 +1013,24 @@ static void update(const cont_state_t* pad, uint32_t pressed, float dt) {
     for (Blast& b : blasts)
         if (b.age < b.life) b.age += dt;
     script.update(dt);
-    if (world && !ending && goal && kills >= goal) {
+    start_flights();
+    if (world && !by_script && !ending && goal && kills >= goal) {
         ending = 2;
         banner("NIVEL COMPLETADO - Y: NIVELES", 1e9f);
         printf("red_two_dc: level won, %d kills\n", kills);
     }
     if (!ending && script.result) {
-        ending = script.result < 0 ? -1 : phase == 2 ? 2 : 1;
+        ending = script.result < 0 ? -1 : world || phase == 2 ? 2 : 1;
         banner(script.result < 0 ? "MISION FALLIDA - START REINTENTA"
-                   : phase == 2 ? "MISION CUMPLIDA" : "OBJETIVO CUMPLIDO", ending == 1 ? 4 : 1e9f);
+                   : world ? "NIVEL COMPLETADO - Y: NIVELES" : phase == 2 ? "MISION CUMPLIDA" : "OBJETIVO CUMPLIDO",
+               ending == 1 ? 4 : 1e9f);
         printf("red_two_dc: phase %d %s\n", phase + 1, script.result > 0 ? "won" : "lost");
+        if (script.ended_by) {
+            const uint8_t* r = script.ended_by->code;
+            printf("red_two_dc: rule of %u: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+                   (unsigned)script.ended_by->owner, r[0], r[1], r[2], r[3], r[8], r[9], r[10], r[11], r[12], r[13],
+                   r[14], r[15], r[16], r[17], r[18], r[19]);
+        }
     }
 }
 
@@ -1053,7 +1089,7 @@ static void hud(void) {
     quad(28, 440, 232, 456, inv, 0xFF202830);
     quad(30, 442, 30 + 2 * health, 454, inv + 1, health > 35 ? 0xFF40C0FF : 0xFFFF4030);
     // counters of the script: towers left, or flights left
-    const int total = world ? goal : phase == 0 ? script.vars[13] : phase == 1 ? 6 : 1;
+    const int total = world ? (by_script ? 0 : goal) : phase == 0 ? script.vars[13] : phase == 1 ? 6 : 1;
     const int done = world ? kills
         : phase == 0 ? script.vars[11] : phase == 1 ? script.vars[23] : script.bit(PORT_BIT);
     for (int i = 0; i < total && i < 24; i++)
@@ -1122,11 +1158,13 @@ unsigned game_frame(const cont_state_t* pad, uint32_t pressed, float dt) {
     cam_y = py + sinf(ppitch) * 22 + 5;
     triangles = 0;
 
+    const uint64_t t0 = timer_us_gettime64();
     pvr_list_begin(PVR_LIST_OP_POLY);
     if (relief)
         triangles += terrain_draw(cam_x, cam_y, cam_z, pyaw, ppitch * 0.8f + 0.06f);
     else
         stars();
+    const uint64_t t1 = timer_us_gettime64();
     int column = (int)((cam_x - origin_x) / cell), row = (int)((cam_z - origin_z) / cell);
     int reach = (int)(FAR_Z / cell) + 1;
     for (int r = row - reach; r <= row + reach; r++)
@@ -1172,6 +1210,7 @@ unsigned game_frame(const cont_state_t* pad, uint32_t pressed, float dt) {
             const float reach = fminf(fmaxf(models[s.model].radius * 15, 400.0f), far_z);
             if (d < reach * reach && (d < 200 * 200) == !pass) draw_far(s.model, s.x, s.y, s.z, s.yaw, 0, d, far_z);
         }
+    const uint64_t t2 = timer_us_gettime64();
     pvr_prim(&flat_hdr, sizeof(flat_hdr));
     for (const Bolt& b : bolts)
         if (b.life > 0) draw_bolt(b);
@@ -1182,5 +1221,20 @@ unsigned game_frame(const cont_state_t* pad, uint32_t pressed, float dt) {
     draw_blasts();
     hud();
     pvr_list_finish();
+    if (world) {  // a line every 5 s: what the level is doing and where the frame goes
+        static float clock;
+        static uint64_t ground_us, scene_us;
+        static int frames;
+        ground_us += t1 - t0, scene_us += t2 - t1, frames++;
+        clock += dt;
+        if (clock >= 5) {
+            int awake = 0;
+            for (int i = 0; i < thing_count; i++)
+                awake += things[i].hp > 0 && (things[i].kind == TIE || things[i].kind == TARGET || things[i].kind == SHOOTER);
+            printf("red_two_dc: state kills %d, enemies up %d, ground %d us, scene %d us, v1 %d v2 %d\n", kills, awake,
+                   (int)(ground_us / frames), (int)(scene_us / frames), (int)script.vars[1], (int)script.vars[2]);
+            clock = 0, ground_us = scene_us = 0, frames = 0;
+        }
+    }
     return triangles;
 }

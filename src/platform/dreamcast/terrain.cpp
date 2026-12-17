@@ -23,6 +23,8 @@ static const uint8_t* light;
 static uint32_t shade[256], haze, zenith;
 static pvr_poly_hdr_t ground_hdr, sky_hdr;
 static float cam_x, cam_y, cam_z;
+static int chunks_x, chunks_z;     // chunks before the field repeats
+static int8_t low_of[64 * 64], high_of[64 * 64];  // height range of each, in steps
 
 static float cam_sy, cam_cy, cam_sp, cam_cp;
 static unsigned triangles;
@@ -60,6 +62,20 @@ bool terrain_set(const void* points, int w, int d, float size, float step, float
     lift = up;
     heights = (const int8_t*)points;
     light = (const uint8_t*)points + w * d;
+    chunks_x = (period_x + CHUNK - 1) / CHUNK;
+    chunks_z = (period_z + CHUNK - 1) / CHUNK;
+    if (chunks_x > 64 || chunks_z > 64) return false;
+    for (int cz = 0; cz < chunks_z; cz++)
+        for (int cx = 0; cx < chunks_x; cx++) {
+            int low = 127, high = -128;
+            for (int j = 0; j <= CHUNK; j += 4)
+                for (int i = 0; i <= CHUNK; i += 4) {
+                    const int h = heights[at(cx * CHUNK + i, cz * CHUNK + j)];
+                    low = h < low ? h : low;
+                    high = h > high ? h : high;
+                }
+            low_of[cz * 64 + cx] = low, high_of[cz * 64 + cx] = high;
+        }
     for (int i = 0; i < 256; i++) shade[i] = tone(look.ground, i);
     haze = 0xFF000000 | look.haze;
     zenith = 0xFF000000 | look.sky;
@@ -116,15 +132,26 @@ static void clipped(const View& a, const View& b, const View& c) {
     triangles++;
 }
 
+struct Scr {  // a vertex on the screen
+    float x, y, inv;
+};
+
+static inline Scr screen(const View& v) {
+    const float inv = 1.0f / v.fwd;
+    return {320.0f + FOCAL * v.right * inv, 240.0f - FOCAL * v.up * inv, inv};
+}
+
 // A strip that alternates between two rows of points.
 static void strip(const View* a, const View* b, int count) {
+    static Scr sa[CHUNK + 1], sb[CHUNK + 1];
     bool front = true;
     for (int i = 0; i < count; i++)
         if (a[i].fwd < NEAR_Z || b[i].fwd < NEAR_Z) front = false;
     if (front) {
+        for (int i = 0; i < count; i++) sa[i] = screen(a[i]), sb[i] = screen(b[i]);
         for (int i = 0; i < count; i++) {
-            project(a[i], false);
-            project(b[i], i == count - 1);
+            emit(sa[i].x, sa[i].y, sa[i].inv, a[i].argb, false);
+            emit(sb[i].x, sb[i].y, sb[i].inv, b[i].argb, i == count - 1);
         }
         triangles += 2 * (count - 1);
     } else {
@@ -143,11 +170,19 @@ static inline View to_view(float x, float y, float z, uint32_t argb) {
 
 static void chunk(int cx, int cz, int lod) {
     static View grid[CHUNK + 1][CHUNK + 1], skirt[CHUNK + 1];
-    int n = CHUNK / lod;
+    const int n = CHUNK / lod;
+    // where the chunk starts in the field, and the field's own cells (no division in the loops)
+    const int bx = wrapped(cx * CHUNK, period_x), bz = wrapped(cz * CHUNK, period_z);
+    int col[CHUNK + 1], row[CHUNK + 1];
+    for (int i = 0; i <= n; i++) {
+        col[i] = bx + i * lod >= period_x ? bx + i * lod - period_x : bx + i * lod;
+        row[i] = (bz + i * lod >= period_z ? bz + i * lod - period_z : bz + i * lod) * width;
+    }
     for (int j = 0; j <= n; j++)
         for (int i = 0; i <= n; i++) {
-            int x = cx * CHUNK + i * lod, z = cz * CHUNK + j * lod, p = at(x, z);
-            grid[j][i] = to_view(x * cell, heights[p] * height_step + lift, z * cell, shade[light[p]]);
+            const int p = row[j] + col[i];
+            grid[j][i] = to_view((cx * CHUNK + i * lod) * cell, heights[p] * height_step + lift,
+                                 (cz * CHUNK + j * lod) * cell, shade[light[p]]);
         }
     for (int j = 0; j < n; j++) strip(grid[j], grid[j + 1], n + 1);
 
@@ -155,10 +190,11 @@ static void chunk(int cx, int cz, int lod) {
     static View edge[CHUNK + 1];
     for (int side = 0; side < 4; side++) {
         for (int i = 0; i <= n; i++) {
-            int u = side < 2 ? i : (side == 2 ? 0 : n), v = side < 2 ? (side ? n : 0) : i;
-            int x = cx * CHUNK + u * lod, z = cz * CHUNK + v * lod, p = at(x, z);
+            const int u = side < 2 ? i : (side == 2 ? 0 : n), v = side < 2 ? (side ? n : 0) : i;
+            const int p = row[v] + col[u];
             edge[i] = grid[v][u];
-            skirt[i] = to_view(x * cell, heights[p] * height_step + lift - 6.0f * lod, z * cell, shade[light[p]]);
+            skirt[i] = to_view((cx * CHUNK + u * lod) * cell, heights[p] * height_step + lift - 6.0f * lod,
+                               (cz * CHUNK + v * lod) * cell, shade[light[p]]);
         }
         strip(edge, skirt, n + 1);
     }
@@ -195,14 +231,9 @@ unsigned terrain_draw(float x, float y, float z, float yaw, float pitch) {
     const int column = (int)floorf(cam_x / (2 * half)), row = (int)floorf(cam_z / (2 * half));
     for (int cz = row - reach; cz <= row + reach; cz++)
         for (int cx = column - reach; cx <= column + reach; cx++) {
-            // the chunk's height range, from a coarse sample of it
-            int low = 127, high = -128;
-            for (int j = 0; j <= CHUNK; j += 4)
-                for (int i = 0; i <= CHUNK; i += 4) {
-                    const int h = heights[at(cx * CHUNK + i, cz * CHUNK + j)];
-                    low = h < low ? h : low;
-                    high = h > high ? h : high;
-                }
+            // the chunk's height range, from the table made when the level loaded
+            const int slot = wrapped(cz, chunks_z) * 64 + wrapped(cx, chunks_x);
+            const int low = low_of[slot], high = high_of[slot];
             float x = (cx * 2 + 1) * half, z = (cz * 2 + 1) * half;
             float tall = (high - low) * height_step * 0.5f;
             float radius = sqrtf(2 * half * half + tall * tall);

@@ -1,7 +1,8 @@
 # Configures, builds and packs build-dc\red_two_dc.cdi.
 # -Data is the folder extract.py wrote from your own disc.
 param([string]$Sdk = 'D:\DreamSDK', [string]$Build = 'build-dc', [string]$Data = "$PSScriptRoot\..\..\..\extracted\data",
-      [string]$Pick = '')  # test discs: a selector entry number, or 'tour'
+      [string]$Pick = '',  # test discs: a selector entry number, or 'tour'
+      [string]$Levels = '')  # repack only these levels ("l05 l12"); the rest of the disc stays as it is
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path "$PSScriptRoot\..\.."
 $dc = "$Sdk\opt\toolchains\dc"
@@ -11,10 +12,12 @@ $env:KOS_CC_BASE = "$dc\sh-elf"
 function Invoke-Tool($exe) { & $exe @args; if ($LASTEXITCODE) { throw "$exe failed ($LASTEXITCODE)" } }
 
 $env:PYTHONDONTWRITEBYTECODE = '1'
-Invoke-Tool python "$PSScriptRoot\pack.py" $Data "$root\$Build\disc\ships"
-Invoke-Tool python "$PSScriptRoot\effects.py" $Data "$root\$Build\disc"
-# every level, basic version
-Invoke-Tool python "$PSScriptRoot\world.py" $Data "$root\$Build\disc\lvl"
+if (-not $Levels) {
+    Invoke-Tool python "$PSScriptRoot\pack.py" $Data "$root\$Build\disc\ships"
+    Invoke-Tool python "$PSScriptRoot\effects.py" $Data "$root\$Build\disc"
+}
+# every level (or those asked for)
+Invoke-Tool python "$PSScriptRoot\world.py" $Data "$root\$Build\disc\lvl" @($Levels -split ' ' | Where-Object { $_ })
 Remove-Item -ErrorAction SilentlyContinue "$root\$Build\disc\terrain.r2t", "$root\$Build\disc\pick.txt"
 if ($Pick) { Set-Content -Encoding ascii "$root\$Build\disc\pick.txt" $Pick }
 # the first mission: surface, fighters and trench
