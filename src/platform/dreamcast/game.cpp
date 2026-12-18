@@ -3,6 +3,9 @@
 // levels (world.py) only ask for enemies shot down. Flight, weapons and enemy
 // behaviour are ours. Untouched, the ship flies itself and cannot be hurt.
 #include "game.h"
+#include "particles.h"
+#include "lights.h"
+#include "sh4.h"
 #include "effects.h"
 #include "script.h"
 #include "spline.h"
@@ -13,6 +16,7 @@
 #include <arch/timer.h>
 #include <malloc.h>
 #include <unistd.h>
+#include <dc/matrix.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,7 +34,7 @@
 
 enum { TILES = 32, M_TURRET = 2 * TILES, M_TOWER, M_SHIP, M_TIE, M_BARRIER, M_PORT, M_TIE_MID, M_TIE_FAR,
        M_XWING_MID, M_XWING_FAR, M_YWING, M_YWING_FAR, M_FALCON, M_VADER, MISSION_MODELS };
-#define MAX_MODELS 160
+#define MAX_MODELS 224
 #define WORLD_SHIP (2 * TILES)  // the player's craft in a world.py file
 #define WORLD_SKY (WORLD_SHIP + 1)  // its sky dome, sized to the far plane (may be empty)
 enum { START, TURRET, TOWER, BARRIER, PORT, FLIGHT, RESTART, GROUP, PACE, LEAVE, TIE, CRAFT, TARGET, SHOOTER };
@@ -47,12 +51,25 @@ struct Batch {
     pvr_poly_hdr_t hdr;
     const Vertex* verts;
     uint32_t count;
+    bool punch;  // see-through texels: submitted after the opaque list
+    uint32_t tris;  // triangles in its strips
+    uint32_t foil;  // 0 none, 1 or 2: the S-foil pair it is on
 };
+
+static uint32_t strip_triangles(const Vertex* v, uint32_t count) {
+    uint32_t total = 0, have = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (++have >= 3) total++;
+        if (v[i].end) have = 0;
+    }
+    return total;
+}
 
 struct Model {
     Batch* batches;
     int count;
     float radius, low;
+    int vertices;
 };
 
 struct Thing {
@@ -84,7 +101,8 @@ struct Matrix {  // model space to camera space
 };
 
 static uint8_t* file;
-static Model models[MAX_MODELS];
+static Model models[MAX_MODELS + 1 + DEBRIS];  // the last: a craft from the caller
+static Batch flown[48], wreck[DEBRIS][8];
 static pvr_ptr_t textures[128];
 static int texture_count;
 static int grid_w, grid_d;
@@ -162,6 +180,26 @@ static bool is_trench(int column, int row) {
 }
 
 static const char* loading_label;
+static float player_shut, drawing_shut;  // S-foils: 0 open, 1 closed
+static uint32_t object_glow;             // the light on the model being drawn
+static const void* shadow_of;            // the batches the ship's shadow was made from
+
+struct Wreck {  // a piece thrown by an explosion
+    float x, y, z, vx, vy, vz, yaw, pitch, bank, spin, age, life;
+    int model;
+};
+static Wreck wrecks[32];
+static int next_wreck;
+
+static void throw_wreckage(float x, float y, float z, float size) {
+    for (int i = 0; i < 4 + (size > 20 ? 3 : 0); i++) {
+        const auto any = [](float by) { return (rand() % 2001 - 1000) * 0.001f * by; };
+        const float speed = 18 + size;
+        wrecks[next_wreck] = {x, y, z, any(speed), any(speed), any(speed), any(3), any(3), any(3), 3 + any(5), 0,
+                              1.6f + any(0.6f), MAX_MODELS + 1 + rand() % DEBRIS};
+        next_wreck = (next_wreck + 1) % 32;
+    }
+}
 
 static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look) {
     struct { char magic[4]; uint32_t textures, models, width, depth; float x, z, cell; uint32_t things; } head;
@@ -174,7 +212,7 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
         return false;
 
     uint16_t sizes[128][2];
-    bool vq[128], mips[128];  // the width carries 0x8000 when the texture is VQ: codebook (2 KB) and one byte per 2x2 texels
+    bool vq[128], mips[128], punch[128];  // the width carries 0x8000 when the texture is VQ: codebook (2 KB) and one byte per 2x2 texels
     for (uint32_t i = 0; i < head.textures; i++) {
         ui_loading(0.35f + 0.4f * i / head.textures, loading_label);
         if (end - p < 4) return false;
@@ -182,7 +220,8 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
         p += 4;
         vq[i] = sizes[i][0] & 0x8000;
         mips[i] = sizes[i][0] & 0x4000;  // a byte per 2x2 texels of every level, then one for 1x1
-        sizes[i][0] &= 0x3FFF;
+        punch[i] = sizes[i][0] & 0x2000;  // ARGB1555, drawn in the punch-through list
+        sizes[i][0] &= 0x1FFF;
         size_t bytes = sizes[i][0] * sizes[i][1] * 2;
         if (vq[i]) {
             bytes = 2048 + 1;
@@ -212,22 +251,29 @@ static bool parse(const uint8_t* p, const uint8_t* end, const TerrainLook& look)
             if (end - p < (int)sizeof(batch)) return false;
             memcpy(&batch, p, sizeof(batch));
             p += sizeof(batch);
+            const uint32_t foil = batch.count >> 30;
+            batch.count &= 0x3FFFFFFF;
             if (batch.texture >= texture_count || batch.count > (size_t)(end - p) / sizeof(Vertex))
                 return false;
             pvr_poly_cxt_t cxt;
             if (batch.texture < 0)
                 pvr_poly_cxt_col(&cxt, PVR_LIST_OP_POLY);
             else
-                pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY,
-                                 PVR_TXRFMT_RGB565 | PVR_TXRFMT_TWIDDLED | (vq[batch.texture] ? PVR_TXRFMT_VQ_ENABLE : 0),
+                pvr_poly_cxt_txr(&cxt, punch[batch.texture] ? PVR_LIST_PT_POLY : PVR_LIST_OP_POLY,
+                                 (punch[batch.texture] ? PVR_TXRFMT_ARGB1555 : PVR_TXRFMT_RGB565) | PVR_TXRFMT_TWIDDLED | (vq[batch.texture] ? PVR_TXRFMT_VQ_ENABLE : 0),
                                  sizes[batch.texture][0], sizes[batch.texture][1],
                                  textures[batch.texture], PVR_FILTER_BILINEAR);
             if (batch.texture >= 0 && mips[batch.texture]) cxt.txr.mipmap = PVR_MIPMAP_ENABLE;
             cxt.gen.culling = PVR_CULLING_NONE;
+            cxt.gen.specular = PVR_SPECULAR_ENABLE;  // for the lights: oargb is added to the texel
             Batch& out = model.batches[model.count++];
+            out.punch = batch.texture >= 0 && punch[batch.texture];
             pvr_poly_compile(&out.hdr, &cxt);
             out.verts = (const Vertex*)p;
             out.count = batch.count;
+            out.foil = foil;
+            out.tris = strip_triangles(out.verts, out.count);
+            model.vertices += batch.count;
             for (uint32_t i = 0; i < batch.count; i++) {
                 const Vertex& v = out.verts[i];
                 model.radius = fmaxf(model.radius, sqrtf(v.x * v.x + v.y * v.y + v.z * v.z));
@@ -413,13 +459,36 @@ void game_free(void) {
     if (!file) return;
     pvr_wait_render_done();
     for (int i = 0; i < texture_count; i++) pvr_mem_free(textures[i]);
-    for (Model& m : models) {
-        free(m.batches);
-        m = {};
+    models[MAX_MODELS] = {};  // not ours to free
+    for (int i = 0; i < MAX_MODELS; i++) {  // the wreckage after them stays
+        free(models[i].batches);
+        models[i] = {};
     }
+    shadow_of = nullptr;
     free(file);
     file = nullptr;
     texture_count = thing_count = 0;
+}
+
+void game_player_model(const GameBatch* batches, int count, float radius) {
+    Model& model = models[MAX_MODELS];
+    model = {flown, count < 48 ? count : 48, radius, 0, 0};
+    for (int i = 0; i < model.count; i++) {
+        flown[i] = {batches[i].hdr, (const Vertex*)batches[i].verts, batches[i].count, false};
+        flown[i].tris = strip_triangles(flown[i].verts, flown[i].count);
+        model.vertices += batches[i].count;
+    }
+    ship_model = MAX_MODELS;
+}
+
+void game_debris(int which, const GameBatch* batches, int count, float radius) {
+    Model& model = models[MAX_MODELS + 1 + which];
+    model = {wreck[which], count < 8 ? count : 8, radius, 0, 0};
+    for (int i = 0; i < model.count; i++) {
+        wreck[which][i] = {batches[i].hdr, (const Vertex*)batches[i].verts, batches[i].count, false};
+        wreck[which][i].tris = strip_triangles(wreck[which][i].verts, wreck[which][i].count);
+        model.vertices += batches[i].count;
+    }
 }
 
 static void banner(const char* line, float seconds);
@@ -488,7 +557,7 @@ static bool load_phase(int number) {
     file_t f = fs_open(path, O_RDONLY);
     if (f < 0) return false;
     size_t size = fs_total(f);
-    file = size < 6 * 1024 * 1024 ? (uint8_t*)memalign(32, size) : nullptr;
+    file = size < 9 * 1024 * 1024 ? (uint8_t*)memalign(32, size) : nullptr;
     bool ok = file != nullptr;
     for (size_t done = 0; ok && done < size;) {  // in pieces, so the bar moves while the disc reads
         const size_t piece = size - done < 262144 ? size - done : 262144;
@@ -505,6 +574,9 @@ static bool load_phase(int number) {
     phase = number;
     ppitch = roll = 0;
     speed = 90;
+    particles_clear();
+    for (Wreck& w : wrecks) w.life = 0;
+    player_shut = 1;  // it arrives with its wings closed, and opens them
     health = 100;
     ending = 0;
     cooldown = torpedo_life = 0;
@@ -540,19 +612,20 @@ static void banner(const char* line, float seconds) {
 }
 
 static void emit(float x, float y, float inv, float u, float v, uint32_t argb, bool end) {
-    pvr_vertex_t out = {};
-    out.flags = end ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-    out.x = x;
-    out.y = y;
-    out.z = inv;
-    out.u = u;
-    out.v = v;
-    out.argb = argb;
-    pvr_prim(&out, sizeof(out));
+    pvr_vertex_t* out = (pvr_vertex_t*)pvr_dr_target();  // straight into the store queues
+    out->flags = end ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+    out->x = x;
+    out->y = y;
+    out->z = inv;
+    out->u = u;
+    out->v = v;
+    out->argb = argb;
+    out->oargb = object_glow;
+    pvr_dr_commit(out);
 }
 
 static void project(const View& v, bool end) {
-    float inv = 1.0f / v.fwd;
+    const float inv = rcp(v.fwd);
     emit(320.0f + FOCAL * v.right * inv, 240.0f - FOCAL * v.up * inv, inv, v.u, v.v, v.argb, end);
 }
 
@@ -596,6 +669,60 @@ static bool visible(const float c[3], float radius) {
         && fabsf(c[1]) - radius * 1.3f <= c[2] * (240.0f / FOCAL);
 }
 
+struct Later {  // a see-through batch: the hardware takes one list at a time
+    const Batch* batch;
+    Matrix m;
+    bool front;
+};
+static Later later[256];
+static int later_count;
+
+static void submit(const Batch& batch, const Matrix& m, bool front) {
+    pvr_prim(&batch.hdr, sizeof(batch.hdr));
+    // The SH4's matrix register takes a vertex per ftrv. Load it after pvr_prim, which may use it.
+    static matrix_t screen __attribute__((aligned(32)));
+    sh4_screen_matrix(&screen, m.x, m.y, m.z, m.at, FOCAL, FOCAL, 320, 240);
+    mat_load(&screen);
+    if (front) {  // nothing to cut: the whole batch goes through the assembly loop, straight to screen
+        sh4_strips(batch.verts, batch.count, 1, 0, object_glow);
+        triangles += batch.tris;
+        return;
+    }
+    // The model reaches the near plane, but most of its strips do not: those still take the assembly loop.
+    for (uint32_t start = 0, i = 0; i < batch.count; i++) {
+        if (!batch.verts[i].end && i + 1 < batch.count) continue;
+        const uint32_t count = i + 1 - start;
+        const Vertex* strip = batch.verts + start;
+        start = i + 1;
+        if (count < 3) continue;
+        uint32_t k = 0;
+        while (k < count && m.at[2] + m.x[2] * strip[k].x + m.y[2] * strip[k].y + m.z[2] * strip[k].z >= NEAR_Z) k++;
+        if (k == count) {
+            sh4_strips(strip, count, 1, 0, object_glow);
+            triangles += count - 2;
+            continue;
+        }
+        View last[3];
+        for (k = 0; k < count; k++) {
+            const Vertex& v = strip[k];
+            last[0] = last[1];
+            last[1] = last[2];
+            last[2] = {m.at[0] + m.x[0] * v.x + m.y[0] * v.y + m.z[0] * v.z,
+                       m.at[1] + m.x[1] * v.x + m.y[1] * v.y + m.z[1] * v.z,
+                       m.at[2] + m.x[2] * v.x + m.y[2] * v.y + m.z[2] * v.z, v.u, v.v, v.argb};
+            if (k >= 2) clipped(last[0], last[1], last[2]);
+        }
+    }
+}
+
+static void draw_later(void) {
+    if (!later_count) return;
+    pvr_list_begin(PVR_LIST_PT_POLY);
+    for (int i = 0; i < later_count; i++) submit(*later[i].batch, later[i].m, later[i].front);
+    pvr_list_finish();
+    later_count = 0;
+}
+
 static void draw(int id, float x, float y, float z, float yaw, float pitch, float bank) {
     const Model& model = models[id];
     if (!model.count) return;
@@ -613,36 +740,70 @@ static void draw(int id, float x, float y, float z, float yaw, float pitch, floa
     }
     const bool front = m.at[2] - model.radius > NEAR_Z;
 
-    for (int b = 0; b < model.count; b++) {
-        const Batch& batch = model.batches[b];
-        pvr_prim(&batch.hdr, sizeof(batch.hdr));
-        View last[3];
-        int have = 0;
-        for (uint32_t i = 0; i < batch.count; i++) {
-            const Vertex& s = batch.verts[i];
-            View v = {m.at[0] + m.x[0] * s.x + m.y[0] * s.y + m.z[0] * s.z,
-                      m.at[1] + m.x[1] * s.x + m.y[1] * s.y + m.z[1] * s.z,
-                      m.at[2] + m.x[2] * s.x + m.y[2] * s.y + m.z[2] * s.z, s.u, s.v, s.argb};
-            if (front) {
-                project(v, s.end);
-                if (++have >= 3) triangles++;
-            } else {
-                last[0] = last[1];
-                last[1] = last[2];
-                last[2] = v;
-                if (++have >= 3) clipped(last[0], last[1], last[2]);
-            }
-            if (s.end) have = 0;
+    Matrix turned[2];  // the S-foils: stored closed, each diagonal pair rolls open about the fuselage
+    const float open = (1 - drawing_shut) * FOIL_ANGLE;
+    for (int w = 0; w < 2 && open > 0; w++) {
+        const float s = sinf(w ? -open : open), c = cosf(open);
+        turned[w] = m;
+        for (int i = 0; i < 3; i++) {
+            turned[w].x[i] = m.x[i] * c + m.y[i] * s;
+            turned[w].y[i] = m.y[i] * c - m.x[i] * s;
         }
     }
+    object_glow = light_count && id != WORLD_SKY ? light_at(x, y, z) : 0;  // the sky takes none
+    for (int b = 0; b < model.count; b++) {
+        const Batch& batch = model.batches[b];
+        const Matrix& by = batch.foil && open > 0 ? turned[batch.foil - 1] : m;
+        if (!batch.punch) submit(batch, by, front);
+        else if (later_count < 256) later[later_count++] = {&batch, by, front};
+    }
+    object_glow = 0;
 }
 
-// A model of a world.py level: the far one past a distance that grows with its
-// size, nothing past `reach`. d is the distance squared.
+// Vertices the full meshes may take in a frame, the player's included: the vertex buffer is the limit.
+#define DETAIL_VERTICES 44000
+static int detail_left;
+
+struct Detail {  // a craft large enough on screen for its full mesh
+    float pixels, x, y, z, yaw, pitch;
+    int id;
+};
+static Detail details[48];
+static int detail_count;
+
+// A model of a world.py level (near, far, full), picked by the pixels it covers on screen. Those large enough
+// for the full mesh wait for draw_details; the far one when tiny. Nothing past `reach`. d is the distance squared.
 static void draw_far(int id, float x, float y, float z, float yaw, float pitch, float d, float reach) {
-    const float radius = models[id].radius, close = fmaxf(radius * 20, 400.0f);
+    const float radius = models[id].radius;
     reach = fminf(fmaxf(radius * 40, 700.0f), reach);
-    if (d < reach * reach) draw(d < close * close ? id : id + 1, x, y, z, yaw, pitch, 0);
+    if (d >= reach * reach) return;
+    float c[3];
+    to_camera(x - cam_x, y - cam_y, z - cam_z, c);
+    if (!visible(c, radius)) return;
+    // to its surface, not its middle: a long ship going past is huge long before its centre is near
+    const float away = sqrtf(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]) - radius * 0.7f;
+    const float pixels = 2 * radius * FOCAL / fmaxf(away, 1.0f);
+    if (pixels > 70 && models[id + 2].vertices && detail_count < 48)
+        details[detail_count++] = {pixels, x, y, z, yaw, pitch, id};
+    else
+        draw(pixels > 28 ? id : id + 1, x, y, z, yaw, pitch, 0);
+}
+
+// The largest on screen take the full meshes until the budget is spent; the rest keep the near one.
+static void draw_details(void) {
+    for (int n = 0; n < detail_count; n++) {
+        for (int i = n + 1; i < detail_count; i++)  // a handful: a selection sort does
+            if (details[i].pixels > details[n].pixels) {
+                const Detail swap = details[n];
+                details[n] = details[i], details[i] = swap;
+            }
+        const Detail& t = details[n];
+        const int full = models[t.id + 2].vertices;
+        const bool fits = full <= detail_left;
+        if (fits) detail_left -= full;
+        draw(fits ? t.id + 2 : t.id, t.x, t.y, t.z, t.yaw, t.pitch, 0);
+    }
+    detail_count = 0;
 }
 
 static void quad(float x0, float y0, float x1, float y1, float inv, uint32_t argb) {
@@ -726,6 +887,9 @@ static void explode(float x, float y, float z, float size, float life = 1.2f) {
     for (Blast& b : blasts)
         if (b.life - b.age < slot->life - slot->age) slot = &b;
     *slot = {x, y, z, size, 0, life};
+    // sparks always; smoke only when something was destroyed, not for a hit
+    burst(x, y, z, 6 + (int)fminf(size, 30) / 2, 20 + size * 2, 0.5f + size * 0.04f, size > 5 ? 4 : 0);
+    if (size > 5) throw_wreckage(x, y, z, size);
 }
 
 // How big a thing is, for hitting it and blowing it up.
@@ -857,6 +1021,9 @@ static void update(const cont_state_t* pad, uint32_t pressed, float dt) {
     ppitch = fminf(fmaxf(ppitch, -0.9f), 0.9f);
     roll += (turn * 0.7f - roll) * fminf(5 * dt, 1.0f);
     speed = boost || (demo && !world && phase == 2) ? 170 : brake ? 45 : 90;
+
+    // the wings close to go faster, as in the game
+    player_shut = approach(player_shut, speed > 100 ? 1 : 0, dt / FOIL_SECONDS);
 
     const float cp = cosf(ppitch), fx = sinf(pyaw) * cp, fy = -sinf(ppitch), fz = cosf(pyaw) * cp;
     px += fx * speed * dt;
@@ -1167,6 +1334,164 @@ static void draw_blasts(void) {
     }
 }
 
+// This frame's lights: the freshest explosions first, then the torpedo and the bolts near the camera.
+static void gather_lights(void) {
+    light_count = 0;
+    const auto add = [](float x, float y, float z, float radius, float r, float g, float b) {
+        const float dx = x - cam_x, dz = z - cam_z, reach = radius + 500;
+        if (light_count < MAX_LIGHTS && dx * dx + dz * dz < reach * reach) lights[light_count++] = {x, y, z, radius, r, g, b};
+    };
+    for (const Blast& b : blasts)
+        if (b.age < b.life) {
+            const float k = 1 - b.age / b.life;
+            add(b.x, b.y, b.z, 20 + b.size * 6, 170 * k, 100 * k, 40 * k);
+        }
+    if (torpedo_life > 0) add(torpedo_x, torpedo_y, torpedo_z, 60, 190, 80, 130);
+    for (const Bolt& b : bolts)
+        if (b.life > 0) add(b.x, b.y, b.z, 35, b.ours ? 160 : 30, b.ours ? 40 : 150, 30);
+}
+
+// The ship seen from above, as a mask: its shadow on the ground, quads that follow the slope.
+static void draw_shadow(void) {
+    if (!(relief || grid_w) || ending == -1) return;
+    const Model& model = models[ship_model];
+    static pvr_ptr_t texture;
+    static pvr_poly_hdr_t header;
+    static uint16_t mask[64 * 64] __attribute__((aligned(32)));
+    if (!model.count) return;
+    if (!texture) {
+        texture = pvr_mem_malloc(sizeof(mask));
+        if (!texture) return;
+        pvr_poly_cxt_t cxt;
+        pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_ARGB4444 | PVR_TXRFMT_TWIDDLED, 64, 64, texture,
+                         PVR_FILTER_BILINEAR);
+        cxt.gen.culling = PVR_CULLING_NONE;
+        cxt.depth.write = PVR_DEPTHWRITE_DISABLE;
+        pvr_poly_compile(&header, &cxt);
+    }
+    if (shadow_of != model.batches) {
+        shadow_of = model.batches;
+        memset(mask, 0, sizeof(mask));
+        const float k = 31.0f / model.radius;
+        for (int b = 0; b < model.count; b++) {
+            const Batch& batch = model.batches[b];
+            float px_[3], py_[3];
+            int have = 0;
+            for (uint32_t i = 0; i < batch.count; i++) {
+                const Vertex& v = batch.verts[i];
+                px_[0] = px_[1], py_[0] = py_[1], px_[1] = px_[2], py_[1] = py_[2];
+                px_[2] = 32 + v.x * k, py_[2] = 32 - v.z * k;
+                if (++have >= 3) {
+                    const float area = (px_[1] - px_[0]) * (py_[2] - py_[0]) - (px_[2] - px_[0]) * (py_[1] - py_[0]);
+                    const int x0 = (int)fminf(px_[0], fminf(px_[1], px_[2])), x1 = (int)fmaxf(px_[0], fmaxf(px_[1], px_[2]));
+                    const int y0 = (int)fminf(py_[0], fminf(py_[1], py_[2])), y1 = (int)fmaxf(py_[0], fmaxf(py_[1], py_[2]));
+                    for (int y = y0; fabsf(area) > 0.01f && y <= y1 && y < 64; y++)
+                        for (int x = x0; x <= x1 && x < 64; x++) {
+                            bool in = x >= 0 && y >= 0;
+                            for (int e = 0; in && e < 3; e++) {
+                                const int n = (e + 1) % 3;
+                                in = ((px_[n] - px_[e]) * (y + 0.5f - py_[e]) - (x + 0.5f - px_[e]) * (py_[n] - py_[e])) * area >= 0;
+                            }
+                            if (in) mask[y * 64 + x] = 0xF000;
+                        }
+                }
+                if (v.end) have = 0;
+            }
+        }
+        pvr_txr_load_ex(mask, texture, 64, 64, PVR_TXRLOAD_16BPP);
+    }
+    const auto floor_at = [](float x, float z) { return (relief ? terrain_height(x, z) : 0.0f) + 0.6f; };
+    const float height = py - floor_at(px, pz);
+    if (height > 200) return;
+    const uint32_t argb = (uint32_t)(150 * (1 - height / 200)) << 24;
+    const float sy = sinf(pyaw), cy = cosf(pyaw), half = model.radius * 32 / 31;
+    // thrown ahead by the height: straight below, the camera behind the ship would hardly see it
+    const float cast = fminf(height, 40.0f) * 1.5f, ox = px + sy * cast, oz = pz + cy * cast;
+    View at[5][5];
+    for (int j = 0; j < 5; j++)
+        for (int i = 0; i < 5; i++) {
+            const float side = (i / 2.0f - 1) * half, ahead = (1 - j / 2.0f) * half;
+            const float x = ox + side * cy + ahead * sy, z = oz + ahead * cy - side * sy;
+            float c[3];
+            to_camera(x - cam_x, floor_at(x, z) - cam_y, z - cam_z, c);
+            at[j][i] = {c[0], c[1], c[2], i / 4.0f, j / 4.0f, argb};
+        }
+    pvr_prim(&header, sizeof(header));
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) {
+            const View* corner[4] = {&at[j][i], &at[j][i + 1], &at[j + 1][i], &at[j + 1][i + 1]};
+            bool ahead = true;
+            for (const View* v : corner) ahead &= v->fwd > NEAR_Z;
+            for (int e = 0; ahead && e < 4; e++) {  // a little nearer than the ground it lies on
+                const View& v = *corner[e];
+                const float inv = 1 / v.fwd;
+                emit(320.0f + FOCAL * v.right * inv, 240.0f - FOCAL * v.up * inv, inv * 1.01f, v.u, v.v, v.argb, e == 3);
+            }
+        }
+}
+
+// The sun's glare in the lens: its glow, and ghosts across the middle of the screen. Hidden behind a hill.
+static void lens_flare(void) {
+    const float sun[3] = {0.53f, 0.3f, 0.79f};  // where world.py lights the ground from is not on record
+    for (int i = 1; relief && i <= 12; i++) {
+        const float far = i * 80.0f;
+        if (terrain_height(cam_x + sun[0] * far, cam_z + sun[2] * far) > cam_y + sun[1] * far) return;
+    }
+    float c[3];
+    to_camera(sun[0], sun[1], sun[2], c);
+    if (c[2] < 0.3f) return;
+    const float x = 320 + FOCAL * c[0] / c[2], y = 240 - FOCAL * c[1] / c[2];
+    const float off = fmaxf(fabsf(x - 320) / 380, fabsf(y - 240) / 300);
+    if (off >= 1) return;
+    const float k = fminf((1 - off) * 2, 1.0f);
+    const auto tint = [k](uint32_t rgb, int alpha) { return rgb | (uint32_t)(alpha * k) << 24; };
+    screen_glow(x, y, 80, tint(0xFFF0C0, 150));
+    screen_glow(x, y, 170, tint(0xFFC080, 35));
+    static const struct { float along, half; uint32_t rgb; } ghosts[4] = {
+        {0.55f, 18, 0x80A0FF}, {0.9f, 10, 0xFFA060}, {1.35f, 34, 0x60FFA0}, {1.8f, 56, 0xA080FF}};
+    for (const auto& g : ghosts)
+        screen_glow(x + (320 - x) * g.along, y + (240 - y) * g.along, g.half, tint(g.rgb, 70));
+}
+
+// What glows this frame (the engines, the bolts, the torpedo) and the smoke of a damaged ship.
+static void fly_glows(float dt) {
+    for (const Bolt& b : bolts)
+        if (b.life > 0) glow(b.x, b.y, b.z, 1.6f, b.ours ? 0xC0FF5030 : 0xC040FF40);
+    if (torpedo_life > 0) {
+        glow(torpedo_x, torpedo_y, torpedo_z, 4, 0xFFFFA0C0);
+        if (!paused) particle(FX_SMOKE, torpedo_x, torpedo_y, torpedo_z, 0, 0, 0, 0.6f, 1, 5, 0x80A0A0A0);
+    }
+    if (ending == -1) return;
+    const float sy = sinf(pyaw), cy = cosf(pyaw), sp = sinf(ppitch), cp = cosf(ppitch);
+    const float sr = sinf(-roll), cr = cosf(-roll);
+    // the model's point (x, y, z) in the world, turned as draw() turns the ship
+    const auto at = [&](float x, float y, float z, float out[3]) {
+        const float ax = cr * x - sr * y, ay = sr * x + cr * y;
+        const float up = ay * cp - z * sp, ahead = ay * sp + z * cp;
+        out[0] = px + ax * cy + ahead * sy, out[1] = py + up, out[2] = pz + ahead * cy - ax * sy;
+    };
+    float p[3];
+    bool xwing = false;  // the S-foils say so: the other craft have their engines elsewhere
+    for (int b = 0; b < models[ship_model].count; b++) xwing |= models[ship_model].batches[b].foil != 0;
+    if (xwing) {
+        const float turn = (1 - player_shut) * FOIL_ANGLE, c = cosf(turn), s = sinf(turn);
+        const float flare = (speed > 100 ? 1.5f : speed < 60 ? 0.6f : 1.0f) * (0.95f + (rand() % 100) * 0.001f);
+        for (int e = 0; e < 4; e++) {
+            const float x = e & 1 ? 1.36f : -1.36f, y = e & 2 ? 0.82f : -0.82f;
+            const float way = x * y > 0 ? s : -s;  // each engine rides on its wing
+            at(x * c - y * way, x * way + y * c, -2.6f, p);
+            glow(p[0], p[1], p[2], 0.85f * flare, 0xFFFF6048);
+            glow(p[0], p[1], p[2], 0.35f * flare, 0xFFFFE0C0);
+        }
+    }
+    static float smoke_wait;
+    if (!paused && health < 35 && (smoke_wait -= dt) <= 0) {
+        smoke_wait = 0.08f;
+        at(1.5f, 0.3f, -3, p);
+        particle(FX_SMOKE, p[0], p[1], p[2], 0, 3, 0, 1.0f, 1.2f, 4, 0xB0606060);
+    }
+}
+
 // ---------------------------------------------------------------- frame
 
 // The enemies, allies and the objective around the ship, seen from above with the nose up.
@@ -1202,7 +1527,7 @@ static void bar(float x, float y, float w, float h, float fraction, uint32_t col
 }
 
 static void hud_panels(void) {
-    const bool art = ui_have_art();
+    const bool art = ui_have_art(), space = world && !relief && !grid_w;  // no ground to be high over
     if (art) {
         // shields in the ring of the game, speed and height beside it
         const uint32_t tint = health > 35 ? 0xFFFFFFFF : 0xFFFF6050;
@@ -1211,12 +1536,15 @@ static void hud_panels(void) {
         ui_digits(56 - ui_digits_width(22, shield, 1) / 2, 412, 22, 0xFFFFFFFF, shield, 1);
         ui_digits(104, 404, 26, 0xFFE0F0FF, (int)speed, 1);
         ui_game_text(104 + ui_digits_width(26, (int)speed, 1) + 6, 410, 0xFFB0C8E0, 0.6f, "VEL");
-        ui_digits(104, 436, 18, 0xFFC8F4C8, (int)(py - ground(px, pz)), 1);
-        ui_game_text(104 + ui_digits_width(18, (int)(py - ground(px, pz)), 1) + 6, 436, 0xFFA0C0A0, 0.6f, "ALT");
+        if (!space) {
+            ui_digits(104, 436, 18, 0xFFC8F4C8, (int)(py - ground(px, pz)), 1);
+            ui_game_text(104 + ui_digits_width(18, (int)(py - ground(px, pz)), 1) + 6, 436, 0xFFA0C0A0, 0.6f, "ALT");
+        }
     } else {
         ui_game_text(30, 28, 0xFFB0E0FF, 0.6f, "ESCUDOS %d%%", (int)health);
         bar(30, 46, 180, 10, health / 100, health > 35 ? 0xFF40C0FF : 0xFFFF4030);
-        ui_game_text(30, 404, 0xFFB0E0FF, 0.6f, "VEL %d  ALT %d", (int)speed, (int)(py - ground(px, pz)));
+        if (space) ui_game_text(30, 404, 0xFFB0E0FF, 0.6f, "VEL %d", (int)speed);
+        else ui_game_text(30, 404, 0xFFB0E0FF, 0.6f, "VEL %d  ALT %d", (int)speed, (int)(py - ground(px, pz)));
         bar(30, 424, 180, 8, (speed - 45) / 125, 0xFF80E080);
     }
     // what is left to do, top centre
@@ -1367,6 +1695,7 @@ bool game_start(const char* path, int first_phase, bool autoplay, const char* la
     cxt.gen.culling = PVR_CULLING_NONE;
     pvr_poly_compile(&hud_hdr, &cxt);
     effects_init();
+    particles_load();
     demo = autoplay;
     paused = false;
     level_path = path;
@@ -1389,6 +1718,14 @@ unsigned game_frame(const cont_state_t* pad, uint32_t pressed, float dt) {
     if (pad && pad->ltrig > 20 && pad->rtrig > 20 && (pressed & CONT_B)) debug_on = !debug_on;
     const uint64_t u0 = timer_us_gettime64();
     if (!paused) {
+        particles_update(dt);
+        for (Wreck& w : wrecks) {
+            if (w.age >= w.life) continue;
+            w.age += dt;
+            if (relief || grid_w) w.vy -= 25 * dt;  // they fall where there is a ground
+            w.x += w.vx * dt, w.y += w.vy * dt, w.z += w.vz * dt;
+            w.yaw += w.spin * dt, w.pitch += w.spin * 0.7f * dt, w.bank += w.spin * 1.3f * dt;
+        }
         update(pad, pressed, dt);
         if (banner_time > 0) banner_time -= dt;
         if (ending == 1 && banner_time <= 0) load_phase(phase + 1);
@@ -1410,9 +1747,11 @@ unsigned game_frame(const cont_state_t* pad, uint32_t pressed, float dt) {
     cam_z = pz - cam_cy * cosf(ppitch) * 22;
     cam_y = py + sinf(ppitch) * 22 + 5;
     triangles = 0;
+    gather_lights();
 
     const uint64_t t0 = timer_us_gettime64();
     pvr_list_begin(PVR_LIST_OP_POLY);
+    detail_left = DETAIL_VERTICES - models[ship_model].vertices;
     if (relief)
         triangles += terrain_draw(cam_x, cam_y, cam_z, pyaw, ppitch * 0.8f + 0.06f);
     else
@@ -1455,25 +1794,37 @@ unsigned game_frame(const cont_state_t* pad, uint32_t pressed, float dt) {
             draw(look[t.craft][far], t.x, t.y, t.z, t.yaw, t.pitch, 0);
         }
     }
-    if (ending != -1) draw(ship_model, px, py, pz, pyaw, ppitch, -roll);
+    for (const Wreck& w : wrecks)
+        if (w.age < w.life) draw(w.model, w.x, w.y, w.z, w.yaw, w.pitch, w.bank);
+    if (ending != -1) {
+        drawing_shut = player_shut;
+        draw(ship_model, px, py, pz, pyaw, ppitch, -roll);
+        drawing_shut = 0;
+    }
     // the near scenery first: past the budget the rest of the frame goes without
     for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < scenery_count && triangles < 9000; i++) {
+        for (int i = 0; i < scenery_count && triangles < 12000; i++) {
             const Piece& s = scenery[i];
             const float d = (s.x - cam_x) * (s.x - cam_x) + (s.z - cam_z) * (s.z - cam_z);
             const float reach = fminf(fmaxf(models[s.model].radius * 15, 400.0f), far_z);
             if (d < reach * reach && (d < 200 * 200) == !pass) draw_far(s.model, s.x, s.y, s.z, s.yaw, 0, d, far_z);
         }
+    draw_details();
     const uint64_t t2 = timer_us_gettime64();
     pvr_prim(&flat_hdr, sizeof(flat_hdr));
     for (const Bolt& b : bolts)
         if (b.life > 0) draw_bolt(b);
     if (torpedo_life > 0) draw_bolt({torpedo_x, torpedo_y, torpedo_z, 200, 0, 0, 1, true});
     pvr_list_finish();
+    draw_later();
 
     const uint64_t h0 = timer_us_gettime64();
     pvr_list_begin(PVR_LIST_TR_POLY);
     draw_blasts();
+    draw_shadow();
+    fly_glows(dt);
+    particles_draw(cam_x, cam_y, cam_z, cam_sy, cam_cy, cam_sp, cam_cp);
+    lens_flare();
     hud();
     pvr_list_finish();
     profile[2] += t1 - t0;

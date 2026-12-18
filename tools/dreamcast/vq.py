@@ -19,19 +19,20 @@ PVRTEX = os.environ.get("PVRTEX", r"D:\DreamSDK\opt\toolchains\dc\kos\utils\pvrt
 CACHE = os.path.join(tempfile.gettempdir(), "r2dc_vq")
 FLAG = 0x8000  # in the width of a texture of a level or craft file: it is VQ
 MIPS = 0x4000  # ... and it carries mipmaps (all textures made here do)
+PUNCH = 0x2000  # its texels are ARGB1555: clear ones are not drawn
 
 
-def png(width, height, rgb):
+def png(width, height, rgb, channels=3):
     def chunk(kind, data):
         body = kind + data
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
-    rows = b"".join(b"\0" + rgb[y * width * 3:(y + 1) * width * 3] for y in range(height))
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", width, height, 8, 2, 0, 0, 0))
+    rows = b"".join(b"\0" + rgb[y * width * channels:(y + 1) * width * channels] for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", width, height, 8, 2 if channels == 3 else 6, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
 
 
-def square(width, height, rgb):
+def square(width, height, rgb, channels=3):
     """The same picture as a square (the hardware wants VQ textures square): each axis stretched, nearest."""
     side = max(width, height)
     if width == height:
@@ -40,8 +41,8 @@ def square(width, height, rgb):
     for y in range(side):
         row = (y * height // side) * width
         for x in range(side):
-            at = (row + x * width // side) * 3
-            out += rgb[at:at + 3]
+            at = (row + x * width // side) * channels
+            out += rgb[at:at + channels]
     return side, bytes(out)
 
 
@@ -50,9 +51,12 @@ def size(side):
     return 2048 + sum((s * s) // 4 for s in (side >> i for i in range(side.bit_length() - 1))) + 1
 
 
-def encode(width, height, rgb):
-    side, rgb = square(width, height, rgb)
-    key = hashlib.sha1(b"m" + struct.pack("<2I", width, height) + rgb).hexdigest()
+def encode(width, height, rgb, clear=None):
+    channels = 4 if clear else 3
+    if clear:
+        rgb = b"".join(rgb[3 * i:3 * i + 3] + clear[i:i + 1] for i in range(width * height))
+    side, rgb = square(width, height, rgb, channels)
+    key = hashlib.sha1((b"a" if clear else b"m") + struct.pack("<2I", width, height) + rgb).hexdigest()
     cached = os.path.join(CACHE, key)
     if os.path.exists(cached):
         with open(cached, "rb") as f:
@@ -60,8 +64,8 @@ def encode(width, height, rgb):
     os.makedirs(CACHE, exist_ok=True)
     src, dst = cached + ".png", cached + ".pvr"
     with open(src, "wb") as f:
-        f.write(png(side, side, rgb))
-    subprocess.run([PVRTEX, "-i", src, "-o", dst, "-f", "RGB565", "-c", "-m"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        f.write(png(side, side, rgb, channels))
+    subprocess.run([PVRTEX, "-i", src, "-o", dst, "-f", "ARGB1555" if clear else "RGB565", "-c", "-m"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     with open(dst, "rb") as f:
         pvr = f.read()
     os.remove(src), os.remove(dst)

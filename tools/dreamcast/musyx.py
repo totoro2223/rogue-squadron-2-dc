@@ -106,25 +106,102 @@ def macros(d, g):
     return out
 
 
-def setup(d, g, sid):
-    """The ids (macros first) of the objects a song's setup needs, or None if it is not in this group:
-    the objects of the first pool are u32 size, u16 id, u16 0, then 8 offsets of u16 lists ended by ffff."""
+def objects(d, g):
+    """The setups of the group's first pool: {id: bytes}. The objects are chained: u32 offset of the next one
+    (0 at the last), u16 id, u16 0, then 8 offsets (from the object's start) of lists and tables."""
     p, size = g["pool"]
     b = d[p:p + size]
-    at = 0
+    out, at = {}, 0
     while at + 8 <= len(b):
-        n, mid = struct.unpack_from(">IH", b, at)
-        if n < 40:
+        nxt, mid = struct.unpack_from(">IH", b, at)
+        end = nxt if at < nxt <= len(b) else len(b)
+        out[mid] = (at, b[at:end])
+        if end == len(b):
+            break
+        at = end
+    return out
+
+
+def setup(d, g, sid):
+    """The ids (macros first) of the objects a song's setup needs, or None if it is not in this group."""
+    found = objects(d, g).get(sid)
+    if found is None:
+        return None
+    base, o = found
+    ids, at = [], struct.unpack_from(">I", o, 8)[0] - base
+    while struct.unpack_from(">H", o, at)[0] != 0xFFFF:
+        ids.append(struct.unpack_from(">H", o, at)[0] & 0x7FFF)
+        at += 2
+    return ids
+
+
+def pool2(d, g):
+    """(macros, keymaps, layers): {id: bytes}; the second pool's header holds where each kind starts."""
+    p, size = g["pool2"]
+    b = d[p:p + size]
+    offs = struct.unpack_from(">4I", b, 0)
+
+    def walk(a, e):
+        out = {}
+        while a + 8 <= e:
+            n, i = struct.unpack_from(">IHxx", b, a)
+            if n < 8:
+                break
+            out[i] = b[a + 8:a + n]
+            a += n
+        return out
+
+    return walk(offs[0], min([o for o in offs[1:] if o] + [size])), walk(offs[2], offs[3] or size), walk(offs[3], size)
+
+
+class Instruments:
+    """What plays when: a song's setup says each MIDI channel's program (its object: a layer that splits the keys among
+    macros, a keymap with a macro per key, or a macro), and a macro's START_SAMPLE command names the sample."""
+
+    def __init__(self, d, g, sid):
+        found = objects(d, g).get(sid)
+        if found is None:
+            raise KeyError("setup %x" % sid)
+        base, o = found
+        self.macros, self.keymaps, self.layers = pool2(d, g)
+        offs = [x - base for x in struct.unpack_from(">8I", o, 8)]
+        self.normal, self.drums = {}, {}
+        for table, at in ((self.normal, offs[5]), (self.drums, offs[6])):
+            while struct.unpack_from(">H", o, at)[0] != 0xFFFF:
+                ident, _, _, program, _ = struct.unpack_from(">HBBBB", o, at)
+                table[program] = ident
+                at += 6
+        self.channels = [struct.unpack_from(">BBBBB", o, offs[7] + 4 + 5 * c) for c in range(16)]  # program, volume, pan, ...
+
+    def sample(self, macro):
+        body = self.macros.get(macro, b"")
+        for i in range(0, len(body) - 7, 8):
+            w0 = struct.unpack_from(">I", body, i)[0]
+            if w0 & 255 == 0x10:
+                return w0 >> 8 & 0xFFFF
+        return None
+
+    def resolve(self, channel, note):
+        """(sample id, semitones to add to the note) for a note on a channel, or None."""
+        program = self.channels[channel][0]
+        ident = (self.drums.get(program) if channel == 9 else None) or self.normal.get(program)
+        if ident is None:
             return None
-        if mid == sid:
-            first = struct.unpack_from(">I", b, at + 8)[0]
-            ids, o = [], at + first
-            while struct.unpack_from(">H", b, o)[0] != 0xFFFF:
-                ids.append(struct.unpack_from(">H", b, o)[0] & 0x7FFF)
-                o += 2
-            return ids
-        at += n
-    return None
+        if ident & 0x8000:
+            body = self.layers.get(ident, b"")
+            for i in range(struct.unpack_from(">I", body, 0)[0]):
+                macro, lo, hi, trans = struct.unpack_from(">HBBb", body, 4 + 12 * i)
+                if lo <= note <= hi:
+                    s = self.sample(macro)
+                    return (s, trans) if s is not None else None
+            return None
+        if ident & 0x4000:
+            body = self.keymaps.get(ident, b"")
+            macro, trans = struct.unpack_from(">Hb", body, 8 * note) if len(body) >= 8 * note + 8 else (0xFFFF, 0)
+            s = None if macro == 0xFFFF else self.sample(macro)
+            return (s, trans) if s is not None else None
+        s = self.sample(ident)
+        return (s, 0) if s is not None else None
 
 
 def needs(d, g, song):

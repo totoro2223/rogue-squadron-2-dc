@@ -14,7 +14,7 @@ El disco arranca en el selector: arriba y abajo eligen, izquierda y derecha
 saltan una página, A o START entra. Sin tocar nada arranca la primera misión a
 los 30 s. En vuelo: stick, A dispara, X torpedo, gatillos aceleran y frenan,
 START pausa o reintenta, Y vuelve al selector (en pausa o al terminar). La
-última entrada es el visor de naves. Sin tocar el mando los niveles se juegan
+última entrada es el hangar de Yavin. Sin tocar el mando los niveles se juegan
 solos y no hay daño.
 
 Para probar: `make-cdi.ps1 -Pick tour` recorre todas las entradas (7 s cada una)
@@ -57,7 +57,7 @@ implementar: `0x0c`, `0x02`, `0x03`, `0x07` y las acciones de voces, cámaras,
 textos y formaciones. Pruebas rápidas sobre un disco ya armado:
 `tools/dreamcast/quick-test.ps1 -Picks 3,15,6 -Seconds 40`.
 
-Interfaz (`ui.cpp`: atlas de glifos del BIOS en la lista translúcida): menú principal (jugar, selector, visor, opciones), HUD con escudos, velocidad, radar y contadores, y un medidor de depuración como el de Carmageddon 2 (FPS, CPU, RAM/VRAM, posición, tiempos por sección, reglas vivas); se oculta con L+R+B. `quick-test.ps1 -Picks -1 -Shots 18` captura el título; `-Shots` saca F12 a esos segundos. El suelo lleva una textura de detalle generada (arena, nieve, hierba, roca), no la del juego. Condiciones sin implementar: 0x0c, 0x02, 0x03 (comparan el campo +872 de un objeto global) y 0x07.
+Interfaz (`ui.cpp`: atlas de glifos del BIOS en la lista translúcida): menú principal (jugar, selector, hangar, opciones), HUD con escudos, velocidad, radar y contadores, y un medidor de depuración como el de Carmageddon 2 (FPS, CPU, RAM/VRAM, posición, tiempos por sección, reglas vivas); se oculta con L+R+B. `quick-test.ps1 -Picks -1 -Shots 18` captura el título; `-Shots` saca F12 a esos segundos. El suelo lleva una textura de detalle generada (arena, nieve, hierba, roca), no la del juego. Condiciones sin implementar: 0x0c, 0x02, 0x03 (comparan el campo +872 de un objeto global) y 0x07.
 
 
 ## Primera misión
@@ -109,8 +109,35 @@ propios.
 
 ## Niveles de detalle
 
-`level.py` simplifica el X-wing y el TIE juntando vértices (`EXTRAS`, tamaño en
-metros). El TIE tiene tres niveles: hasta 60 m, hasta 180 m y más lejos.
+El disco trae un solo detalle por modelo, así que `world.py` genera tres: lejos,
+cerca y completo. `game.cpp` elige por el tamaño en pantalla: las naves que pasan
+de 70 px esperan y, de mayor a menor, toman el modelo completo mientras entre en
+el presupuesto de vértices del cuadro. `level.py` cose los triángulos en tiras.
+En la primera misión, el X-wing y el TIE se simplifican juntando vértices
+(`EXTRAS`, tamaño en metros).
+
+**Alas del X-wing.** Las mallas de las alas van marcadas en los archivos (dos bits
+altos de la cantidad de vértices) y la consola abre cada pareja diagonal 10° (vienen cerradas), como
+`XWing_wm_an`. Se cierran con el impulso (gatillo derecho) y se abren al soltarlo;
+al empezar un nivel salen cerradas y se abren. En el hangar las estacionadas están
+cerradas y la elegida se abre cuando llega la cámara. Las demás animaciones de
+naves (`_an`) no están.
+
+**Partículas** (`particles.cpp`): chispas y humo en explosiones e impactos, brillo
+en los motores del X-wing, los láseres y el torpedo, estela del torpedo y humo de
+la nave dañada. El brillo y el humo son las texturas del disco (`sfx/glw`,
+`sfx/smoke`); cómo se usan es propio.
+
+**Luces, restos, sombra y destello.** Explosiones, láseres y torpedo alumbran el
+suelo (por vértice) y los modelos (color de desplazamiento) (`lights.h`); las
+explosiones grandes tiran los restos del disco (`sfx/miscDebris`); la nave deja en
+el suelo una sombra hecha de su silueta, y el sol produce destellos de lente. La
+posición del sol es supuesta.
+
+**Rendimiento.** En la consola el juego va bastante más lento que en el emulador,
+así que los bucles calientes van en ensamblador SH4 (`sh4.h`: `ftrv`, `fsrra` y
+las store queues). Las tiras que quedan enteras delante de la cámara van por ahí;
+solo las que cruzan el plano cercano se cortan en C.
 
 Autotest de las reglas en PC:
 
@@ -120,12 +147,18 @@ Autotest de las reglas en PC:
 
 **Front end en 3D.** Los menús del juego original son escenas 3D (`data/frontend`: símbolo rebelde, casco, medallas, transiciones, y por pantalla un nodo `_su` y una animación `_an`). `tools/dreamcast/frontend.py` corta el símbolo, el casco y las cuatro medallas como modelos del visor. El menú principal gira el símbolo detrás de las opciones y el título es la imagen del juego con START. `frontend.py` también escribe `menu.txt`: los textos del juego en español (`text/Spanish`, claves `FrntEnd/...`) y las posiciones de cada pantalla leídas de sus nodos `_su` (traslación en la palabra 22 de cada nodo de 104 bytes; se toma como píxeles con el origen en el centro, una suposición). Con eso la pantalla de título pone START y OPTIONS donde las pone el juego, y OPCIONES muestra sus siete entradas con sus textos y posiciones. De OPCIONES solo "opciones de juego" hace algo (la info de debug). Falta leer las animaciones `_an` (cámara, transiciones), las medallas en la pantalla de resultados y las cortinas (`calWipe`, `dsWipe`).
 
-La sala de briefing del selector (`briefing`: `rbr_table`, `rbr_center`) y los modelos de hangar de cada nave
-(`plCraft/*_ha`, reducidos a ~4500 vértices y texturas de 128) salen de tu disco en `frontend.py`. La cámara de la
-sala y la caída de los ítems de OPCIONES usan las curvas de `_rbr_cam0_an` y `options_an`, decodificadas
-(pistas de polinomios cúbicos por tramos; los valores finales coinciden con las posiciones de `_su`) y muestreadas
-a `anim.txt`. Sin decodificar: el resto de las `_an` (título, cortinas, subpantallas) y el giro de la mesa (pista 0).
-Sin música todavía: el juego usa MusyX (no iMUSE) y sus canciones no están decodificadas.
+**Hangar.** `hangar.py` arma el selector de naves con los datos del disco
+(`lvlPack05/l20`, el hangar de Yavin): la sala, las naves estacionadas y las
+curvas de cámara y despegue de cada una; solo el paso de una vista a otra es
+propio. Se entra desde el menú y antes de cada misión; izquierda y derecha cambian
+de nave, A despega, B vuelve. No se dibujan lámparas ni pilotos, y el Y-wing vuela
+con el mismo manejo y armas que el X-wing. La sala va cortada en bloques y solo se
+dibuja lo que ve la cámara.
+
+Entre pantallas hay un fundido a negro; la barra de carga queda para los niveles.
+
+**Transparencias.** Las texturas con huecos (la Estrella de la Muerte) van en
+ARGB1555 por la lista punch-through.
 
 ## Música (en curso)
 

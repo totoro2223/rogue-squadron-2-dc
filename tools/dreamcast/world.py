@@ -13,7 +13,8 @@ model of each in the top byte of its first word), no rules, paths, and then
   u32 scenery; per piece: u32 model, f32 x, y, z, yaw
   u32 width, depth of the height field (0: none), f32 cell, f32 step,
   s8 heights and u8 light, padded to 4
-Models 0-63 are tiles (near, far), 64 is the player's craft, 65 the sky dome (maybe empty), then pairs: near, far.
+Models 0-63 are tiles (near, far), 64 is the player's craft, 65 the sky dome (maybe empty), then triples: near, far,
+full (maybe empty).
 """
 import math
 import os
@@ -27,10 +28,12 @@ import terrain
 
 TILES = 32
 PLAYER = 2 * TILES
-MAX_MODELS = 160
+MAX_MODELS = 224
 MAX_TEXTURES = 127
 NEAR_VERTICES, FAR_VERTICES = 1800, 450
-PLAYER_VERTICES = 2500
+# Everything that is not a crowd also gets a full mesh, drawn while they are large on screen (game.cpp, draw_far)
+FULL_VERTICES, CRAFT_VERTICES = 16000, 3000
+FULL_TOTAL = 220000  # per level: 6 MB of main memory
 # models whose skeleton scales them (the nodes of their _su); the mesh alone is a fraction of the size
 SCALE = {"atstAI": 2.5, "atatAI": 2.3}
 SKY = re.compile(r"sky\d\d(_nb)?$", re.I)
@@ -260,8 +263,15 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
         for name in names:
             found = SKY.match(name) and fetch(name)
             if found:
-                top = max(sum(c * c for c in p) ** 0.5 for _, _, strips in found for s in strips for p, _, _ in s)
-                return scaled(found, 1.6 * far / top)
+                reach = lambda b: max(sum(c * c for c in p) ** 0.5 for _, _, strips in b for s in strips for p, _, _ in s)
+                dome = 1.6 * far
+                out = scaled(found, dome / reach(found))
+                for extra in names:  # the Death Star, asteroids: put just inside the dome, the same size in the sky
+                    if re.match(name[:5] + r"_(ds|as\d)$", extra, re.I):
+                        part = fetch(extra)
+                        if part:
+                            out += scaled(part, 0.95 * dome / reach(part))
+                return out
         return []
 
     field = None
@@ -283,7 +293,8 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
                 models[lod * TILES + n] = fetch("%04d_%d" % (n, lod), (None, "00"))
     own = fetch(known.get("tievader" if imperial_player else "xwing_wm", ""), ("00", "02", None))
     own = own or fetch("XWing_wm", ("xw",))  # not every level carries it
-    models.append(reduced(own, PLAYER_VERTICES))  # seen from behind, 22 m away
+    models.append(reduced(own, FULL_VERTICES))  # seen from behind, 22 m away: always large
+    sharp = {key for key, _, _ in own if key}  # textures kept at twice the side
     models.append(sky(1500.0 if field or tiles else 6000.0))  # as far as game.cpp sees: SKY
 
     recs = records(phase, here)
@@ -296,9 +307,9 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
     for name in [t[1] for t in things if t[1]] + [s[0] for s in scenery]:
         count[name] = count.get(name, 0) + 1
     fighting = {t[1] for t in things if t[1]}
-    index = {}
+    index, total = {}, 0
     for name in sorted(count, key=lambda n: (n not in fighting, -count[n], n)):
-        if len(models) + 2 > MAX_MODELS:
+        if len(models) + 3 > MAX_MODELS:
             break
         found = fetch(name)
         if not found:
@@ -307,8 +318,17 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
             found = scaled(found, SCALE[name])
         index[name] = len(models)
         crowd = count[name] > 60  # a forest: every tree has to be cheap
-        models.append(reduced(found, NEAR_VERTICES // 6 if crowd else NEAR_VERTICES))
+        low = name.lower()
+        craft = not crowd and (name in fighting or low.endswith("_wm") or low.startswith("gfx"))
+        models.append(reduced(found, NEAR_VERTICES // 6 if crowd else CRAFT_VERTICES if craft else NEAR_VERTICES))
         models.append(reduced(found, FAR_VERTICES // 4 if crowd else FAR_VERTICES))
+        full = [] if crowd else reduced(found, FULL_VERTICES)  # transports and cruisers too, not only fighters
+        if vertices(full) <= vertices(models[-2]) or total + vertices(full) > FULL_TOTAL:
+            full = []
+        elif low.endswith("_wm") or low.startswith("tie"):
+            sharp.update(key for key, _, _ in full if key)
+        total += vertices(full)
+        models.append(full)
 
     # flights that a rule starts later wait until it does; if what starts them is something this
     # port cannot tell (a distance, the player's state) they fly from the beginning
@@ -350,13 +370,15 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
 
     # the textures of the models drawn most come first; past the limit, flat
     order = {k: i for i, k in enumerate(list(textures)[:MAX_TEXTURES])}
-    side, level.MAX_SIDE = level.MAX_SIDE, 128  # VQ: a 128 side costs less than the 64 of RGB565 did
-    body = [level.texture(*textures[k]) for k in order]
+    side, body = level.MAX_SIDE, []
+    for k in order:
+        level.MAX_SIDE = 256 if k in sharp else 128  # VQ: a 128 side costs less than the 64 of RGB565 did
+        body.append(level.texture(*textures[k]))
     level.MAX_SIDE = side
     for batches in models:
         body.append(struct.pack("<I", len(batches)))
         for key, color, strips in batches:
-            body.append(struct.pack("<iI", order.get(key, -1), sum(map(len, strips))))
+            body.append(struct.pack("<iI", order.get(key, -1), sum(map(len, strips)) | sum(color[3:]) << 30))
             body += [struct.pack("<5f2I", *p, *uv, pack_shade(n, color), i == len(s) - 1)
                      for s in strips for i, (p, n, uv) in enumerate(s)]
     body.append(tiles + bytes(-len(tiles) % 4))
@@ -388,7 +410,7 @@ def build(files, imperial_player, shift=(0, 0, 0.0)):
 
 
 def pack_shade(normal, color):
-    return level.pack.shade(normal, color)
+    return level.pack.shade(normal, color[:3])
 
 
 def read(path):

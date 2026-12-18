@@ -1,7 +1,8 @@
 // Red Two Dreamcast. Boots into the level selector: up and down pick, left and
 // right jump a page, A or START goes. Flying: stick, A fires, X torpedo,
 // triggers boost and brake, START pauses, Y back to the selector when paused or
-// over. Craft viewer: stick turns, triggers zoom, d-pad changes ship, Y back.
+// over. Hangar (before a mission, and its own entry): d-pad changes craft, A
+// takes off (A again skips), B back.
 // Left alone, the selector starts the first mission and it plays by itself.
 // /cd/pick.txt (test discs): an entry number, or "tour" to go through them all.
 #include <ctype.h>
@@ -55,30 +56,33 @@ static const Entry entries[] = {
     {"16 DEFENSA IMPERIAL 1", "/cd/lvl/l16_01.r2l", 0},
     {"16 DEFENSA IMPERIAL 2", "/cd/lvl/l16_02.r2l", 0},
     {"17 YAVIN 4", "/cd/lvl/l17_01.r2l", 0},
-    {"VISOR DE NAVES", "", 0},
+    {"HANGAR DE YAVIN", "", 0},
 };
 #define ENTRIES (int)(sizeof(entries) / sizeof(entries[0]))
 
-enum Mode { SPLASH, TITLE, MENU, OPTIONS, MISSION, VIEWER };  // TITLE is the main menu
+enum Mode { SPLASH, TITLE, MENU, OPTIONS, MISSION, SELECT };  // TITLE is the main menu
 
 struct Vertex {  // as written by pack.py
     float x, y, z, u, v;
     uint32_t argb, end;
 };
 
-#define MAX_BATCHES 32
+#define MAX_BATCHES 48  // textures
+#define MAX_PARTS 256   // batches: the hangar's room comes cut in blocks
 
 struct Batch {
     pvr_poly_hdr_t hdr;
     const Vertex* verts;  // inside Ship::file
     uint32_t count;
+    float mid[3], radius;  // around its vertices, to skip what the camera cannot see
+    uint32_t foil;         // 0 none, 1 or 2: the S-foil pair it is on
 };
 
 struct Ship {
     uint8_t* file;
     float radius;
     int batch_count, texture_count;
-    Batch batches[MAX_BATCHES];
+    Batch batches[MAX_PARTS];
     pvr_ptr_t textures[MAX_BATCHES];
 };
 
@@ -122,19 +126,20 @@ static bool parse_ship(Ship* ship, const uint8_t* p, const uint8_t* end) {
     if (end - p < (int)sizeof(head)) return false;
     memcpy(&head, p, sizeof(head));
     p += sizeof(head);
-    if (memcmp(head.magic, "R2M2", 4) || head.textures > MAX_BATCHES || head.batches > MAX_BATCHES)
+    if (memcmp(head.magic, "R2M2", 4) || head.textures > MAX_BATCHES || head.batches > MAX_PARTS)
         return false;
     ship->radius = head.radius;
 
     uint16_t sizes[MAX_BATCHES][2];
-    bool vq[MAX_BATCHES], mips[MAX_BATCHES];  // 0x8000 in the width: VQ, a 2 KB codebook and a byte per 2x2 texels
+    bool vq[MAX_BATCHES], mips[MAX_BATCHES], punch[MAX_BATCHES];  // 0x8000 in the width: VQ, a 2 KB codebook and a byte per 2x2 texels
     for (uint32_t i = 0; i < head.textures; i++) {
         if (end - p < 4) return false;
         memcpy(sizes[i], p, 4);
         p += 4;
         vq[i] = sizes[i][0] & 0x8000;
         mips[i] = sizes[i][0] & 0x4000;  // a byte per 2x2 texels of every level, then one for 1x1
-        sizes[i][0] &= 0x3FFF;
+        punch[i] = sizes[i][0] & 0x2000;  // ARGB1555: opaque here
+        sizes[i][0] &= 0x1FFF;
         size_t bytes = sizes[i][0] * sizes[i][1] * 2;
         if (vq[i]) {
             bytes = 2048 + 1;
@@ -154,6 +159,8 @@ static bool parse_ship(Ship* ship, const uint8_t* p, const uint8_t* end) {
         if (end - p < (int)sizeof(batch)) return false;
         memcpy(&batch, p, sizeof(batch));
         p += sizeof(batch);
+        const uint32_t foil = batch.count >> 30;  // the top bits: the S-foil pair it is on
+        batch.count &= 0x3FFFFFFF;
         if (batch.texture >= ship->texture_count || batch.count > (size_t)(end - p) / sizeof(Vertex))
             return false;
 
@@ -161,15 +168,25 @@ static bool parse_ship(Ship* ship, const uint8_t* p, const uint8_t* end) {
         if (batch.texture < 0)
             pvr_poly_cxt_col(&cxt, PVR_LIST_OP_POLY);
         else
-            pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_TWIDDLED | (vq[batch.texture] ? PVR_TXRFMT_VQ_ENABLE : 0),
+            pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, (punch[batch.texture] ? PVR_TXRFMT_ARGB1555 : PVR_TXRFMT_RGB565) | PVR_TXRFMT_TWIDDLED | (vq[batch.texture] ? PVR_TXRFMT_VQ_ENABLE : 0),
                              sizes[batch.texture][0], sizes[batch.texture][1],
                              ship->textures[batch.texture], PVR_FILTER_BILINEAR);
         if (batch.texture >= 0 && mips[batch.texture]) cxt.txr.mipmap = PVR_MIPMAP_ENABLE;
         cxt.gen.culling = PVR_CULLING_NONE;
+        cxt.gen.specular = PVR_SPECULAR_ENABLE;  // game.cpp lights these too (Y-wing, wreckage)
         Batch& out = ship->batches[ship->batch_count++];
         pvr_poly_compile(&out.hdr, &cxt);
         out.verts = (const Vertex*)p;
         out.count = batch.count;
+        out.foil = foil;
+        float low[3] = {1e9f, 1e9f, 1e9f}, high[3] = {-1e9f, -1e9f, -1e9f};
+        for (uint32_t n = 0; n < batch.count; n++) {
+            const float at[3] = {out.verts[n].x, out.verts[n].y, out.verts[n].z};
+            for (int k = 0; k < 3; k++) low[k] = fminf(low[k], at[k]), high[k] = fmaxf(high[k], at[k]);
+        }
+        float square = 0;
+        for (int k = 0; k < 3; k++) out.mid[k] = (low[k] + high[k]) / 2, square += (high[k] - out.mid[k]) * (high[k] - out.mid[k]);
+        out.radius = sqrtf(square);
         p += batch.count * sizeof(Vertex);
     }
     return true;
@@ -177,7 +194,7 @@ static bool parse_ship(Ship* ship, const uint8_t* p, const uint8_t* end) {
 
 static bool load_ship(const char* name, Ship* ship) {
     char path[64];
-    snprintf(path, sizeof(path), DIR_PATH "/%s", name);
+    snprintf(path, sizeof(path), name[0] == '/' ? "%s" : DIR_PATH "/%s", name);
     free_ship(ship);
     file_t f = fs_open(path, O_RDONLY);
     if (f < 0) return false;
@@ -223,17 +240,22 @@ struct Pt {
     uint32_t argb;
 };
 
-static void put(const Pt& p, bool last, float mid_x, float mid_y, float zbase) {
-    const float inv = 1.0f / p.z;
-    pvr_vertex_t v = {};
-    v.flags = last ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-    v.x = mid_x + 480.0f * p.x * inv;
-    v.y = mid_y - 480.0f * p.y * inv;
-    v.z = zbase + inv * 8.0f;
-    v.u = p.u;
-    v.v = p.v;
-    v.argb = p.argb;
-    pvr_prim(&v, sizeof(v));
+#include "sh4.h"
+
+static float mirror = 1;  // -1: +x of the camera is to the left of the screen
+
+static inline void put(const Pt& p, bool last, float mid_x, float mid_y, float zbase) {
+    const float inv = rcp(p.z);
+    pvr_vertex_t* v = (pvr_vertex_t*)pvr_dr_target();  // straight into the store queues
+    v->flags = last ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+    v->x = mid_x + mirror * 480.0f * p.x * inv;
+    v->y = mid_y - 480.0f * p.y * inv;
+    v->z = zbase + inv * 8.0f;
+    v->u = p.u;
+    v->v = p.v;
+    v->argb = p.argb;
+    v->oargb = 0;
+    pvr_dr_commit(v);
 }
 
 static void triangle(const Pt& a, const Pt& b, const Pt& c, float mid_x, float mid_y, float zbase) {
@@ -254,25 +276,208 @@ static void triangle(const Pt& a, const Pt& b, const Pt& c, float mid_x, float m
     for (int i = 0; i < n; i++) put(out[order[n - 3][i]], i == n - 1, mid_x, mid_y, zbase);
 }
 
-static void draw_free(const Ship* ship, const float m[5], const float c[5], float mid_x, float mid_y, float zbase) {
+// A piece of a strip, in camera space: whole when it is all ahead (a third of the vertices), else cut triangle by
+// triangle; nothing when it is all to one side of a centred screen.
+static void piece(const Pt* p, int n, float mid_x, float mid_y, float zbase) {
+    bool ahead = true;
+    unsigned out = mid_x == 320 ? 15 : 0;  // the sides every vertex is beyond
+    for (int i = 0; i < n; i++) {
+        if (p[i].z < 0.08f) ahead = false;
+        const float wx = p[i].z * 0.68f, wy = p[i].z * 0.52f;
+        out &= (p[i].x > wx) | (-p[i].x > wx) << 1 | (p[i].y > wy) << 2 | (-p[i].y > wy) << 3;
+    }
+    if (out) return;
+    if (ahead)
+        for (int i = 0; i < n; i++) put(p[i], i == n - 1, mid_x, mid_y, zbase);
+    else
+        for (int i = 2; i < n; i++) triangle(p[i - 2], p[i - 1], p[i], mid_x, mid_y, zbase);
+}
+
+// The model's axes with an S-foil pair rolled open (they are stored closed), about the fuselage.
+static __attribute__((noinline)) void turned(float out[4][4], const float in[4][4], uint32_t foil, float shut) {
+    const float turn = foil ? (1 - shut) * FOIL_ANGLE : 0;
+    const float s = sinf(foil == 2 ? -turn : turn), c = cosf(turn);
+    for (int i = 0; i < 4; i++) {
+        out[0][i] = in[0][i] * c + in[1][i] * s;
+        out[1][i] = in[1][i] * c - in[0][i] * s;
+        out[2][i] = in[2][i];
+        out[3][i] = in[3][i];
+    }
+}
+
+static void draw_free(const Ship* ship, const float m[5], const float c[5], float mid_x, float mid_y, float zbase,
+                      float shut = 1) {
     const float my = sinf(m[3]), mc = cosf(m[3]), cy = cosf(c[3]), sy = sinf(c[3]), cp = cosf(c[4]), sp = sinf(c[4]);
+    const float k = m[4], dx = m[0] - c[0], dy = m[1] - c[1], dz = m[2] - c[2];
+    // model to camera in one matrix, for the SH4's vector unit: x right, y up, z ahead
+    const float xx = (mc * cy + my * sy) * k, xz = (my * cy - mc * sy) * k, xt = dx * cy - dz * sy;
+    const float zx = (mc * sy - my * cy) * k, zz = (my * sy + mc * cy) * k, zt = dx * sy + dz * cy;
+    static matrix_t to_eye __attribute__((aligned(32)));
+    const float columns[4][4] = {{xx, zx * sp, zx * cp, 0}, {0, k * cp, -k * sp, 0}, {xz, zz * sp, zz * cp, 0},
+                                 {xt, dy * cp + zt * sp, zt * cp - dy * sp, 1}};
+    memcpy(to_eye, columns, sizeof(columns));
+    static Pt w[64];
     for (int b = 0; b < ship->batch_count; b++) {
         const Batch& batch = ship->batches[b];
-        pvr_prim(&batch.hdr, sizeof(batch.hdr));
-        Pt w[3];
+        float axes[4][4];
+        turned(axes, columns, batch.foil, shut);
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++) to_eye[i][j] = axes[i][j];
+        mat_load(&to_eye);
+        float ax = batch.mid[0], ay = batch.mid[1], az = batch.mid[2];
+        mat_trans_single3_nodiv(ax, ay, az);
+        const float r = batch.radius * k;
+        if (az + r < 0.08f) continue;  // behind
+        if (mid_x == 320 && (fabsf(ax) - r * 1.3f > az * 0.68f || fabsf(ay) - r * 1.3f > az * 0.52f)) continue;  // to a side
+        uint32_t* header = (uint32_t*)pvr_dr_target();
+        memcpy(header, &batch.hdr, 32);
+        pvr_dr_commit(header);
+        if (az - r > 0.08f) {  // all of it ahead: the assembly loop, straight to screen
+            static matrix_t screen __attribute__((aligned(32)));
+            sh4_screen_matrix(&screen, axes[0], axes[1], axes[2], axes[3], mirror * 480, 480, mid_x, mid_y);
+            mat_load(&screen);
+            sh4_strips(batch.verts, batch.count, 8, zbase);
+            continue;
+        }
         int have = 0;
         for (uint32_t i = 0; i < batch.count; i++) {
             const Vertex& s = batch.verts[i];
-            const float x = (s.x * mc + s.z * my) * m[4] + m[0] - c[0], y = s.y * m[4] + m[1] - c[1],
-                        z = (s.z * mc - s.x * my) * m[4] + m[2] - c[2];
-            const float x1 = x * cy - z * sy, z1 = x * sy + z * cy;
-            w[0] = w[1];
-            w[1] = w[2];
-            w[2] = {x1, y * cp + z1 * sp, z1 * cp - y * sp, s.u, s.v, s.argb};
-            if (++have >= 3) triangle(w[0], w[1], w[2], mid_x, mid_y, zbase);
-            if (s.end) have = 0;
+            float x = s.x, y = s.y, z = s.z;
+            mat_trans_single3_nodiv(x, y, z);
+            w[have++] = {x, y, z, s.u, s.v, s.argb};
+            if (s.end || have == 64) {
+                if (have >= 3) piece(w, have, mid_x, mid_y, zbase);
+                if (s.end) have = 0;
+                else w[0] = w[62], w[1] = w[63], have = 2;  // the strip goes on
+                mat_load(&to_eye);
+            }
         }
     }
+}
+
+// The craft selector: the game's own hangar at Yavin (hangar.py, level 20 of the disc). Ten craft stand where
+// the level parks them; five can be chosen, each with the take-off scene of the game, whose first frame is
+// the view the selector has of it. ponytail: the flight from one view to the next is ours (a straight ease).
+#define HANGAR "/cd/hangar/"
+#define SCENE_FRAMES 181
+
+struct Parked {
+    uint32_t model;  // 0 X-wing, 1 Y-wing
+    float x, y, z, yaw;
+};
+struct Choice {
+    uint32_t parked;
+    float frame[SCENE_FRAMES][9];  // craft x y z heading, camera x y z pitch yaw
+};
+static Parked parked[16];
+static Choice choices[5];
+static uint32_t parked_count, choice_count;
+static Ship hall, craft_near[2], craft_mid[2], craft_far[2], flown;
+static int choice;
+static float mine_shut = 1;  // the S-foils of the craft being looked at: they open once the camera is there
+static float eye[5], eye_from[5], travel;  // camera x y z yaw pitch; how far the flight to the next view is
+static float takeoff = -1;                 // frame of the take-off scene, or -1
+static float hangar_dt;                    // seconds the last frame took: the scenes run at 30 a second
+static bool hangar_up;
+
+static void hangar_free(void) {
+    free_ship(&hall);
+    for (int i = 0; i < 2; i++) free_ship(&craft_near[i]), free_ship(&craft_mid[i]), free_ship(&craft_far[i]);
+    hangar_up = false;
+}
+
+// The camera of a moment of a scene, as draw_free takes it.
+static void eye_of(const float* f, float out[5]) {
+    out[0] = f[4], out[1] = f[5], out[2] = f[6];
+    out[3] = f[8] + F_PI;
+    out[4] = -f[7];
+}
+
+static bool hangar_load(void) {
+    bool ok = false;
+    file_t f = fs_open(HANGAR "hangar.bin", O_RDONLY);
+    if (f >= 0) {
+        ok = fs_read(f, &parked_count, 4) == 4 && parked_count <= 16
+            && fs_read(f, parked, parked_count * sizeof(Parked)) == (ssize_t)(parked_count * sizeof(Parked))
+            && fs_read(f, &choice_count, 4) == 4 && choice_count && choice_count <= 5
+            && fs_read(f, choices, choice_count * sizeof(Choice)) == (ssize_t)(choice_count * sizeof(Choice));
+        fs_close(f);
+    }
+    ok = ok && load_ship(HANGAR "room.r2m", &hall);
+    static const char* const file[2][3] = {{HANGAR "xwing.r2m", HANGAR "xwing_far.r2m", HANGAR "xwing_mid.r2m"},
+                                           {HANGAR "ywing.r2m", HANGAR "ywing_far.r2m", HANGAR "ywing_mid.r2m"}};
+    for (int i = 0; i < 2 && ok; i++) {
+        ok = load_ship(file[i][0], &craft_near[i]) && load_ship(file[i][1], &craft_far[i])
+             && load_ship(file[i][2], &craft_mid[i]);
+    }
+    printf("red_two_dc: hangar %s, %u KB video memory free\n", ok ? "loaded" : "FAILED",
+           (unsigned)(pvr_mem_available() / 1024));
+    if (!ok) return false;
+    choice %= (int)choice_count;
+    eye_of(choices[choice].frame[0], eye);
+    travel = 1;
+    takeoff = -1;
+    return hangar_up = true;
+}
+
+static void hangar_turn(int by) {
+    memcpy(eye_from, eye, sizeof(eye));
+    choice = (choice + by + (int)choice_count) % (int)choice_count;
+    travel = 0;
+}
+
+static bool in_view(const float at[3], float radius) {
+    const float x = at[0] - eye[0], y = at[1] - eye[1], z = at[2] - eye[2];
+    const float cy = cosf(eye[3]), sy = sinf(eye[3]), cp = cosf(eye[4]), sp = sinf(eye[4]);
+    const float x1 = x * cy - z * sy, z1 = x * sy + z * cy, y2 = y * cp + z1 * sp, z2 = z1 * cp - y * sp;
+    return z2 + radius > 0 && fabsf(x1) - radius * 1.3f < z2 * 0.67f && fabsf(y2) - radius * 1.3f < z2 * 0.5f;
+}
+
+static void hangar_draw(void) {
+    float craft_now[4] = {};
+    const Choice& c = choices[choice];
+    if (takeoff >= 0) {
+        const int a = (int)takeoff, b = a + 1 < SCENE_FRAMES ? a + 1 : a;
+        const float k = takeoff - a;
+        float f[9];
+        for (int i = 0; i < 9; i++) f[i] = c.frame[a][i] + (i == 3 || i == 8 ? 0 : (c.frame[b][i] - c.frame[a][i]) * k);
+        memcpy(craft_now, f, sizeof(craft_now));
+        eye_of(f, eye);
+    } else if (travel < 1) {
+        travel = fminf(travel + hangar_dt / 1.2f, 1.0f);
+        float to[5];
+        eye_of(c.frame[0], to);
+        const float s = travel * travel * (3 - 2 * travel);
+        for (int i = 0; i < 5; i++) {
+            float d = to[i] - eye_from[i];
+            if (i == 3) d = atan2f(sinf(d), cosf(d));  // the short way round
+            eye[i] = eye_from[i] + d * s;
+        }
+    }
+    // parked craft keep their wings closed; the chosen one shows them off and closes them again to leave
+    const float shut = takeoff >= 0 || travel < 1 ? 1 : 0, step = hangar_dt / FOIL_SECONDS;
+    mine_shut = shut > mine_shut ? fminf(mine_shut + step, shut) : fmaxf(mine_shut - step, shut);
+    pvr_list_begin(PVR_LIST_OP_POLY);
+    ui_begin(false);
+    ui_box(0, 0, 640, 480, 0xFF000000);
+    mirror = -1;  // the level is right handed, like the missions
+    const float origin[5] = {0, 0, 0, 0, 1};
+    draw_free(&hall, origin, eye, 320, 240, 12);
+    int close = 2;  // parked craft that may take the middle mesh: the vertex buffer holds no more
+    for (uint32_t i = 0; i < parked_count; i++) {
+        const Parked& p = parked[i];
+        float m[5] = {p.x, p.y, p.z, p.yaw, 1};
+        const bool mine = i == c.parked;
+        if (mine && takeoff >= 0) memcpy(m, craft_now, sizeof(craft_now));
+        const Ship* s = mine ? &craft_near[p.model & 1] : &craft_far[p.model & 1];
+        if (!in_view(m, s->radius)) continue;
+        const float x = m[0] - eye[0], y = m[1] - eye[1], z = m[2] - eye[2];
+        if (!mine && close > 0 && x * x + y * y + z * z < 36 * s->radius * s->radius)  // over some 160 pixels
+            s = &craft_mid[p.model & 1], close--;
+        draw_free(s, m, eye, 320, 240, 12, mine ? mine_shut : 1);
+    }
+    mirror = 1;
+    pvr_list_finish();
 }
 
 // A field of stars behind the menus, drifting past.
@@ -291,8 +496,6 @@ static void draw_stars(unsigned frame) {
 // The game's title picture, while the title and the options are up; stars elsewhere.
 static int scene_seen = -1;
 static unsigned scene_start;
-static const Ship* room_craft;  // what floats over the table (the ship selector)
-static float room_craft_yaw;
 static bool title_art, title_tried, symbol_tried, room_tried;
 static Ship symbol;  // the Rebel symbol of the game's menus, turning behind them
 static Ship room_table, room_center;  // the briefing room of the mission selector
@@ -376,21 +579,13 @@ static void ease(float* v, float to, float k) {
 // What a screen needs from the disc, before its frame starts (a loading screen shows meanwhile).
 static void preload(bool picture, Scene scene) {
     if (picture && !title_tried) {
-        ui_loading(0.1f, "");
         title_art = ui_title_load(), title_tried = true;
     } else if (!picture && scene != S_ROOM && !symbol_tried) {
-        ui_loading(0.1f, "");
         load_ship("rebelSymbol.r2m", &symbol), symbol_tried = true;
     } else if (!picture && scene == S_ROOM && !room_tried) {
-        ui_loading(0.1f, "SALA DE BRIEFING");
         load_ship("rbrTable.r2m", &room_table);
-        ui_loading(0.6f, "SALA DE BRIEFING");
         load_ship("rbrCenter.r2m", &room_center), room_tried = true;
-        ui_loading(1.0f, "SALA DE BRIEFING");
-    } else {
-        return;
     }
-    ui_loading_end();
 }
 
 static void backdrop(unsigned frame, bool picture, Scene scene = S_SYMBOL) {
@@ -431,10 +626,6 @@ static void backdrop(unsigned frame, bool picture, Scene scene = S_SYMBOL) {
             const float table[5] = {0, 0, 0, spin, 1}, hall[5] = {0, 0, 0, 0, 1};
             if (room_center.file) draw_free(&room_center, hall, camera, 470, 250, 12);
             if (room_table.file) draw_free(&room_table, table, camera, 470, 250, 12);
-            if (room_craft && room_craft->file) {
-                const float craft[5] = {0, 1.0f, 0, room_craft_yaw, 0.7f / room_craft->radius};
-                draw_free(room_craft, craft, camera, 470, 250, 12);
-            }
         } else if (symbol.file) {
             draw(&symbol, cam.yaw, cam.pitch, symbol.radius * cam.dist, cam.x, cam.y, 12);
         }
@@ -454,18 +645,18 @@ struct MenuLine {
     char key[44], text[80];
     float x, y;
 };
-static MenuLine mlines[260];
+static MenuLine mlines[300];
 static int mcount;
 
-static void load_menu(void) {
-    file_t f = fs_open("/cd/menu.txt", O_RDONLY);
+static void load_menu(const char* path) {
+    file_t f = fs_open(path, O_RDONLY);
     if (f < 0) return;
     static char buffer[24 * 1024];
     const ssize_t size = fs_read(f, buffer, sizeof(buffer) - 1);
     fs_close(f);
     if (size <= 0) return;
     buffer[size] = 0;
-    for (char* line = strtok(buffer, "\n"); line && mcount < 260; line = strtok(nullptr, "\n")) {
+    for (char* line = strtok(buffer, "\n"); line && mcount < 300; line = strtok(nullptr, "\n")) {
         char* bar = strchr(line, '|');
         if (!bar) continue;
         *bar = 0;
@@ -547,7 +738,7 @@ static void draw_main(int selected, unsigned frame) {
     const float x = 50, y = 170;
     row(x, y, selected == 0, SP_COUNT, "JUGAR");
     row(x, y + 44, selected == 1, SP_COUNT, mtext("rbr/SelMission", "SELECTOR DE NIVELES"));
-    row(x, y + 88, selected == 2, SP_COUNT, "VISOR DE NAVES");
+    row(x, y + 88, selected == 2, SP_COUNT, "HANGAR");
     ui_game_text(50, y + 150, 0xFFC0C8D0, 0.6f, "B: VOLVER AL TITULO");
     fade_quad();
     pvr_list_finish();
@@ -647,29 +838,34 @@ int main(void) {
     pvr_init_params_t params = {};
     params.opb_sizes[0] = PVR_BINSIZE_32;  // opaque polygons
     params.opb_sizes[2] = PVR_BINSIZE_16;  // translucent: the mission's HUD
-    params.vertex_buf_size = 1536 * 1024;
-    params.opb_overflow_count = 4;
+    params.opb_sizes[4] = PVR_BINSIZE_16;  // punch-through: see-through textures
+    params.vertex_buf_size = 1792 * 1024;  // two of them come out of video memory: 2048 left l15's textures out
+    params.opb_overflow_count = 8;
     pvr_init(&params);
     ui_init();
     music_init();
-    load_menu();
+    static Ship pieces[DEBRIS];  // the wreckage explosions throw: loaded once, kept
+    for (int i = 0; i < DEBRIS; i++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/cd/fx/debris%d.r2m", i);
+        if (!load_ship(path, &pieces[i])) continue;
+        GameBatch parts[8];
+        const int count = pieces[i].batch_count < 8 ? pieces[i].batch_count : 8;
+        for (int b = 0; b < count; b++)
+            parts[b] = {pieces[i].batches[b].hdr, pieces[i].batches[b].verts, pieces[i].batches[b].count};
+        game_debris(i, parts, count, pieces[i].radius);
+    }
+    load_menu("/cd/menu.txt");
+    load_menu("/cd/hangar/hangar.txt");
     load_anim();
     mpos("symbol", &sym_x, &sym_y, 500, 250);
 
-    list_ships();
-    for (int i = 0; i < name_count; i++)
-        if (strstr(names[i], "_ha.r2m")) craft[craft_count++] = i;
-    if (!craft_count)
-        for (; craft_count < name_count; craft_count++) craft[craft_count] = craft_count;
-    printf("red_two_dc: %d ships\n", name_count);
-
-    static Ship ship;
     Mode mode = SPLASH, back = TITLE, want = SPLASH;  // back: where Y goes from a level; want: where the fade goes
-    int current = 0, loaded = -1, selected = 0, main_item = 0, option_item = 0, splash_item = 0;
+    int selected = 0, pending = -1, main_item = 0, option_item = 0, splash_item = 0;
     bool autoplay = true;  // the ship flies itself until the player touches the pad
-    float yaw = 0.6f, pitch = 0.5f, zoom = 2.3f;
-    bool touched = false;
-    uint32_t held = 0, shown = 0;
+    int going = -1;       // the entry to go into once the screen is black
+    bool picked = false;  // a craft was chosen in the hangar for the mission about to start
+    uint32_t held = 0;
     unsigned timed = 0;
     uint64_t since = 0, last = 0, idle = timer_ms_gettime64(), entered = 0;
     const int pick = read_pick();
@@ -692,10 +888,7 @@ int main(void) {
         const char* wanted = mode == MISSION ? mission_song : "menu";
         if (strcmp(wanted, song)) {  // the screen's music: samples go to sound RAM
             snprintf(song, sizeof(song), "%s", wanted);
-            ui_loading(0.3f, "MUSICA");
             music_play(song);
-            ui_loading(1.0f, "MUSICA");
-            ui_loading_end();
         }
         music_update();
         if (fade_dir > 0 && (fade += 0.12f) >= 1) {  // black: the next screen takes over
@@ -703,8 +896,10 @@ int main(void) {
             fade_dir = -1;
             idle = now;
             if (mode == SPLASH) ui_title_free(), title_art = title_tried = false;
+            if (want != SELECT && hangar_up) hangar_free();
+            if (going >= 0) start = going, going = -1;
             mode = want;
-            if (mode == VIEWER) touched = false, loaded = -1, drop_art();
+            if (mode == SELECT) pending = -1, drop_art();
             if (mode == OPTIONS) option_item = 0;
         } else if (fade_dir < 0 && (fade -= 0.08f) <= 0) {
             fade = 0;
@@ -721,13 +916,23 @@ int main(void) {
             start = -1;
             const Entry& e = entries[selected];
             drop_title();
+            hangar_free();
             timed = 0;
             since = 0;
             last = 0;
-            loaded = -1;
-            if (e.path && !e.path[0]) {
-                mode = VIEWER;
+            if ((e.path && !e.path[0]) || (!autoplay && !picked)) {  // the hangar first
+                pending = e.path && !e.path[0] ? -1 : selected;
+                mode = SELECT;
             } else if (game_start(e.path, e.phase, autoplay, e.label)) {
+                if (!autoplay && choices[choice].parked < parked_count && parked[choices[choice].parked].model == 1
+                        && load_ship(HANGAR "ywing_fly.r2m", &flown)) {
+                    static GameBatch ywing[48];
+                    const int parts = flown.batch_count < 48 ? flown.batch_count : 48;
+                    for (int i = 0; i < parts; i++)
+                        ywing[i] = {flown.batches[i].hdr, flown.batches[i].verts, flown.batches[i].count};
+                    game_player_model(ywing, parts, flown.radius);
+                }
+                picked = false;
                 const char* slash = e.path ? strrchr(e.path, '/') : nullptr;
                 snprintf(mission_song, sizeof(mission_song), "t%02d", slash ? atoi(slash + 2) % 11 : 0);  // lNN_PP
                 mode = MISSION;
@@ -752,9 +957,9 @@ int main(void) {
             if (pressed & CONT_DPAD_UP) main_item = (main_item + 2) % 3;
             if ((pressed & CONT_B) && !fade_dir) want = SPLASH, fade_dir = 1;
             if (pressed & (CONT_A | CONT_START)) {
-                if (main_item == 0) start = 0, autoplay = false, back = TITLE;
+                if (main_item == 0) going = 0, want = mode, fade_dir = 1, autoplay = false, back = TITLE;
                 else if (main_item == 1) want = MENU, fade_dir = 1;
-                else if (main_item == 2) want = VIEWER, fade_dir = 1;
+                else if (main_item == 2) want = SELECT, fade_dir = 1;
             } else if (now - idle > IDLE_SECONDS * 1000) {
                 start = 0, autoplay = true, back = TITLE;
             }
@@ -781,16 +986,16 @@ int main(void) {
             if (pressed & CONT_DPAD_RIGHT)
                 selected = selected + MENU_ROWS < ENTRIES ? selected + MENU_ROWS : ENTRIES - 1;
             if (pressed & CONT_DPAD_LEFT) selected = selected > MENU_ROWS ? selected - MENU_ROWS : 0;
-            if (pressed & (CONT_A | CONT_START)) start = selected, autoplay = false, back = MENU;
+            if ((pressed & (CONT_A | CONT_START)) && !fade_dir) going = selected, want = mode, fade_dir = 1, autoplay = false, back = MENU;
             else if ((pressed & CONT_B) && !tour && pick < 0 && !fade_dir) want = TITLE, fade_dir = 1;
             else if (now - idle > IDLE_SECONDS * 1000 && (tour || pick >= 0)) start = 0, autoplay = true;
             draw_menu(selected, frame);
             continue;
         }
-        if ((pressed & CONT_Y) && (mode == VIEWER || game_may_leave())) {
+        if (mode == MISSION && (pressed & CONT_Y) && game_may_leave()) {
             game_free();
-            free_ship(&ship);
-            mode = mode == VIEWER ? TITLE : back;
+            mode = back;
+            fade = 1, fade_dir = -1;  // the menu comes out of black
             idle = now;
             continue;
         }
@@ -812,63 +1017,57 @@ int main(void) {
             }
             continue;
         }
-        if (st) {
-            uint32_t tapped = st->buttons & ~shown;
-            shown = st->buttons;
-            int jx = abs(st->joyx) > 20 ? st->joyx : 0;
-            int jy = abs(st->joyy) > 20 ? st->joyy : 0;
-            if (jx || jy || st->ltrig > 20 || st->rtrig > 20
-                    || (tapped & (CONT_DPAD_LEFT | CONT_DPAD_RIGHT)))
-                touched = true;
-            yaw += jx * 0.0004f;
-            pitch += jy * 0.0004f;
-            zoom += (st->ltrig - st->rtrig) * 0.00008f;
-            zoom = fminf(fmaxf(zoom, 1.2f), 6.0f);
-            if (tapped & CONT_DPAD_RIGHT) current = (current + 1) % craft_count;
-            if (tapped & CONT_DPAD_LEFT) current = (current + craft_count - 1) % craft_count;
+        // the hangar
+        if (!hangar_up && !hangar_load()) {
+            mode = TITLE;
+            continue;
         }
-        if (!touched) {
-            yaw += 0.01f;
-            current = (frame / TOUR_FRAMES) % craft_count;
+        hangar_dt = last ? fminf((now - last) / 1000.0f, 0.1f) : 1.0f / 60;
+        last = now;
+        const bool demo = pick >= 0;  // test discs: it shows each craft taking off
+        if (takeoff < 0) {
+            if (pressed & CONT_DPAD_RIGHT) hangar_turn(1);
+            if (pressed & CONT_DPAD_LEFT) hangar_turn(-1);
+            if ((pressed & (CONT_A | CONT_START)) || (demo && frame % TOUR_FRAMES == TOUR_FRAMES - 1)) takeoff = 0;
+            if ((pressed & (CONT_B | CONT_Y)) && !fade_dir) want = pending >= 0 ? back : TITLE, fade_dir = 1;
+        } else {
+            takeoff = fminf(takeoff + 30 * hangar_dt, SCENE_FRAMES - 1);
+            const bool over = takeoff >= SCENE_FRAMES - 1 || ((pressed & (CONT_A | CONT_START)) && takeoff > 2);
+            if (over && pending >= 0 && !fade_dir) {  // to black over the end of the take-off, then the mission
+                going = pending, picked = true, want = SELECT, fade_dir = 1;
+            } else if (over && pending < 0) {  // only looking: back to the selector
+                takeoff = -1;
+                hangar_turn(demo ? 1 : 0);
+            }
         }
-        preload(false, S_ROOM);
-        if (current != loaded) {
-            ui_loading(0.2f, craft_label(names[craft[current]]));
-            bool ok = load_ship(names[craft[current]], &ship);
-            ui_loading(1.0f, craft_label(names[craft[current]]));
-            ui_loading_end();
-            printf("red_two_dc: %s %s, %d textures, %u KB video memory free\n", names[craft[current]],
-                   ok ? "loaded" : "FAILED", ship.texture_count,
-                   (unsigned)(pvr_mem_available() / 1024));
-            loaded = current;
-            timed = 0;
-            since = timer_ms_gettime64();
-        }
-
         pvr_wait_ready();
         pvr_scene_begin();
-        room_craft = ship.file ? &ship : nullptr;
-        room_craft_yaw = yaw;
-        backdrop(frame, false, S_ROOM);
+        hangar_draw();
         pvr_list_begin(PVR_LIST_TR_POLY);
         ui_begin(true);
-        const char* label = craft_label(names[craft[current]]);
-        ui_box(0, 400, 640, 480, 0x90050810);
-        ui_game_text(320 - ui_game_width(1.0f, label) / 2, 410, 0xFFFFE070, 1.0f, "%s", label);
-        ui_game_text(170, 450, 0xFF8090A0, 0.6f, "IZQ/DER: NAVE    PALANCA: GIRAR    Y: VOLVER");
+        if (takeoff < 0) {
+            const bool y = parked[choices[choice].parked].model == 1;
+            const char* name = y ? mtext("craftNames/YWING", "ALA-Y") : mtext("craftNames/XWING", "ALA-X");
+            const char* title = mtext("selectCraft", "ELIGE NAVE");
+            char line[48];
+            snprintf(line, sizeof(line), "%s  %d/%u", name, choice + 1, (unsigned)choice_count);
+            ui_box(0, 396, 640, 480, 0x90050810);
+            ui_game_text(320 - ui_game_width(1.1f, title) / 2, 22, 0xFFFFD040, 1.1f, "%s", title);
+            ui_game_text(320 - ui_game_width(1.0f, line) / 2, 408, 0xFFFFE070, 1.0f, "%s", line);
+            ui_game_text(150, 448, 0xFF8090A0, 0.6f, "IZQ/DER: NAVE    A: DESPEGAR    B: VOLVER");
+        }
         fade_quad();
         pvr_list_finish();
         pvr_scene_finish();
-        room_craft = nullptr;
 
         // Average over a few seconds; the clock restarts after each load.
-        if (++timed == TOUR_FRAMES - 1) {
-            printf("red_two_dc: %s %.1f fps\n", names[craft[current]],
-                   timed * 1000.0f / (float)(timer_ms_gettime64() - since));
+        if (!since) since = timer_ms_gettime64();
+        if (++timed == TOUR_FRAMES / 2) {
+            printf("red_two_dc: hangar %.1f fps\n", timed * 1000.0f / (float)(timer_ms_gettime64() - since));
             timed = 0;
             since = timer_ms_gettime64();
         }
     }
-    free_ship(&ship);
+    hangar_free();
     return 0;
 }

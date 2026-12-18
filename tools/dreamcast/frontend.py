@@ -79,6 +79,10 @@ def tracks(blob):
     out = []
     for at in struct.unpack_from(">%dI" % n, blob, 12):
         flags, _, length, start = struct.unpack_from(">Iff" + "f", blob, at)
+        if not flags & 0xFFFF:  # 8 bytes: a value that does not change
+            value = struct.unpack_from(">f", blob, at + 4)[0]
+            out.append((0.0, [(0.0, (0.0, 0.0, 0.0, value), 0.0)]))
+            continue
         p, segs = at + 16, []
         for i in range(flags & 0xFFFF):
             c = struct.unpack_from(">4f", blob, p)

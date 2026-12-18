@@ -11,7 +11,7 @@ struct Event { uint32_t tick; uint8_t sample, note, velocity, pad; uint16_t leng
 struct Sample { sfxhnd_t handle; uint16_t rate; uint8_t root, loops; uint32_t loop_start, loop_end; };
 struct Voice { int channel; uint32_t off; bool loops; };
 
-const int MAX_SAMPLES = 40, MAX_VOICES = 40;
+const int MAX_SAMPLES = 96, MAX_VOICES = 40;
 bool ready;
 bool playing;
 Sample samples[MAX_SAMPLES];

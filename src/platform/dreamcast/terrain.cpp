@@ -4,7 +4,10 @@
 // own ground is a blend of maps that this port does not read yet).
 // ponytail: four generated textures, one per kind of ground.
 #include "terrain.h"
+#include "sh4.h"
+#include "lights.h"
 
+#include <dc/matrix.h>
 #include <math.h>
 #include <string.h>
 
@@ -167,19 +170,20 @@ bool terrain_set(const void* points, int w, int d, float size, float step, float
 }
 
 static void emit(float x, float y, float inv, uint32_t argb, bool end, float u = 0, float w = 0) {
-    pvr_vertex_t v = {};
-    v.flags = end ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-    v.x = x;
-    v.y = y;
-    v.z = inv;
-    v.u = u;
-    v.v = w;
-    v.argb = argb;
-    pvr_prim(&v, sizeof(v));
+    pvr_vertex_t* v = (pvr_vertex_t*)pvr_dr_target();  // straight into the store queues
+    v->flags = end ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+    v->x = x;
+    v->y = y;
+    v->z = inv;
+    v->u = u;
+    v->v = w;
+    v->argb = argb;
+    v->oargb = 0;
+    pvr_dr_commit(v);
 }
 
 static void project(const View& v, bool end) {
-    float inv = 1.0f / v.fwd;
+    const float inv = rcp(v.fwd);
     emit(320.0f + FOCAL * v.right * inv, 240.0f - FOCAL * v.up * inv, inv, v.argb, end, v.u, v.v);
 }
 
@@ -214,7 +218,7 @@ struct Scr {  // a vertex on the screen
 };
 
 static inline Scr screen(const View& v) {
-    const float inv = 1.0f / v.fwd;
+    const float inv = rcp(v.fwd);
     return {320.0f + FOCAL * v.right * inv, 240.0f - FOCAL * v.up * inv, inv};
 }
 
@@ -240,10 +244,10 @@ static void strip(const View* a, const View* b, int count) {
 }
 
 static inline View to_view(float x, float y, float z, uint32_t argb) {
-    float dx = x - cam_x, dy = y - cam_y, dz = z - cam_z;
-    float right = dz * cam_sy - dx * cam_cy, ahead = dx * cam_sy + dz * cam_cy;
-    return {right, dy * cam_cp + ahead * cam_sp, ahead * cam_cp - dy * cam_sp, argb, x * (1 / TEX_METRES),
-            z * (1 / TEX_METRES)};
+    if (light_count) argb = brighten(argb, light_at(x, y, z));
+    const float u = x * (1 / TEX_METRES), v = z * (1 / TEX_METRES);
+    mat_trans_single3_nodiv(x, y, z);  // by the camera matrix terrain_draw loaded
+    return {x, y, z, argb, u, v};
 }
 
 static void chunk(int cx, int cz, int lod) {
@@ -304,6 +308,18 @@ unsigned terrain_draw(float x, float y, float z, float yaw, float pitch) {
     triangles = 0;
     sky();
     pvr_prim(&ground_hdr, sizeof(ground_hdr));
+    // world to camera for to_view (emit does not touch the matrix register, pvr_prim may)
+    static matrix_t to_eye __attribute__((aligned(32)));
+    const float basis[3][3] = {{-cam_cy, cam_sy * cam_sp, cam_sy * cam_cp},
+                               {0, cam_cp, -cam_sp},
+                               {cam_sy, cam_cy * cam_sp, cam_cy * cam_cp}};
+    for (int c = 0; c < 3; c++) {
+        for (int r = 0; r < 3; r++) to_eye[c][r] = basis[c][r];
+        to_eye[c][3] = 0;
+    }
+    for (int r = 0; r < 3; r++) to_eye[3][r] = -(basis[0][r] * cam_x + basis[1][r] * cam_y + basis[2][r] * cam_z);
+    to_eye[3][3] = 1;
+    mat_load(&to_eye);
     const float half = CHUNK * cell * 0.5f;
     const int reach = (int)(FAR_Z / (2 * half)) + 1;
     const int column = (int)floorf(cam_x / (2 * half)), row = (int)floorf(cam_z / (2 * half));

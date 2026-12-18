@@ -86,12 +86,14 @@ def model(data, sections, name, textures, where):
         return []
     base = sections[name + "_ge"][0]
     head = sections[name + "_si"][0]
+    parts = [(bone, material, mesh.mesh(data, base, record, formats)[2])
+             for record, formats, material, bone in mesh.walk(data, base, True)]
+    foil = foils(parts) if name.lower().startswith("xwing") else {}
     batches = {}
-    for record, formats, material in mesh.walk(data, base):
-        _, _, strips = mesh.mesh(data, base, record, formats)
-        batches.setdefault(material, []).extend(s for s in strips if len(s) >= 3)
+    for bone, material, strips in parts:
+        batches.setdefault((material, foil.get(bone, 0)), []).extend(s for s in strips if len(s) >= 3)
     out = []
-    for material, strips in sorted(batches.items()):
+    for (material, wing), strips in sorted(batches.items()):
         at = head + 8 + 0x110 * material
         width, height = struct.unpack_from(">HH", data, at + 0x34)
         key = None
@@ -100,38 +102,87 @@ def model(data, sections, name, textures, where):
             if key not in where:
                 key = None  # ponytail: texture held by neither file, drawn flat
             else:
-                textures.setdefault(key, (width, height) + where[key])
-        out.append((key, tuple(data[at + 0x18:at + 0x1B]), strips))
+                textures.setdefault(key, (width, height) + where[key] + (data[at + 0x39],))
+        out.append((key, tuple(data[at + 0x18:at + 0x1B]) + (wing,), strips))  # the colour, then the S-foil it is on
+    return out
+
+
+def foils(parts):
+    """{bone: 1 or 2} for the bones that hold an S-foil: those reaching past 3 m to the sides. 1 is the pair on the
+    diagonal where x and y have the same sign, 2 the other one; game.cpp turns them opposite ways to close them."""
+    lean = {}
+    for bone, _, strips in parts:
+        for strip in strips:
+            for p, _, _ in strip:
+                if abs(p[0]) > 3:
+                    lean[bone] = lean.get(bone, 0) + p[0] * p[1]
+    return {bone: 1 if v > 0 else 2 for bone, v in lean.items()}
+
+
+def stripped(triangles):
+    """Triangle strips covering the triangles, greedily (nothing is culled, so the winding does not matter).
+    A corner is (position, normal, uv); the same position and uv are the same corner."""
+    ids = [[(c[0], tuple(c[2])) for c in t] for t in triangles]
+    edges = {}
+    for i, t in enumerate(ids):
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            edges.setdefault(frozenset((t[a], t[b])), []).append(i)
+    used, out = bytearray(len(ids)), []
+
+    def next_to(a, b):
+        for i in edges.get(frozenset((a, b)), ()):
+            if not used[i]:
+                return i
+
+    for first, t in enumerate(ids):
+        if used[first]:
+            continue
+        used[first] = 1
+        # start on the turn of the corners whose last edge leads somewhere
+        turn = next((k for k in range(3) if next_to(t[(k + 1) % 3], t[(k + 2) % 3]) is not None), 0)
+        keys = [t[(turn + k) % 3] for k in range(3)]
+        strip = [triangles[first][(turn + k) % 3] for k in range(3)]
+        while True:
+            i = next_to(keys[-2], keys[-1])
+            if i is None:
+                break
+            used[i] = 1
+            k = next((k for k in range(3) if ids[i][k] not in keys[-2:]), 0)
+            keys.append(ids[i][k])
+            strip.append(triangles[i][k])
+        out.append(strip)
     return out
 
 
 def simplify(batches, size):
     """A lower detail level: vertices sharing a cube of `size` become one, and
-    the triangles that collapse go away. The corners keep their own uv.
-    ponytail: one strip per triangle; stitch them if vertex count still matters.
+    the triangles that collapse go away. Corners of a cube whose uv are close share one, and
+    the triangles are stitched into strips.
     """
     floor = math.floor  # unrolled: this is where packing every level spends its time
-    cube = lambda p: (floor(p[0] / size), floor(p[1] / size), floor(p[2] / size))
+    # a wing's vertices stay apart from the body's: they move
+    cube = lambda p, wing: (floor(p[0] / size), floor(p[1] / size), floor(p[2] / size), wing)
     points = {}
-    for _, _, strips in batches:
+    for _, color, strips in batches:
         for strip in strips:
             for p, _, _ in strip:
-                points.setdefault(cube(p), set()).add(tuple(p))
+                points.setdefault(cube(p, color[3:] if isinstance(color, tuple) else ()), set()).add(tuple(p))
     centre = {k: tuple(sum(c) / len(v) for c in zip(*v)) for k, v in points.items()}
-    out, seen = [], set()
+    out, seen, uvs = [], set(), {}
     for key, color, strips in batches:
         kept = []
         for strip in strips:
             for i in range(len(strip) - 2):
                 corners = strip[i:i + 3]
-                cubes = [cube(p) for p, _, _ in corners]
+                cubes = [cube(p, color[3:] if isinstance(color, tuple) else ()) for p, _, _ in corners]
                 face = frozenset(cubes)
                 if len(face) < 3 or face in seen:
                     continue
                 seen.add(face)
-                kept.append([(centre[c], n, uv) for c, (_, n, uv) in zip(cubes, corners)])
+                kept.append([uvs.setdefault((key, c, round(uv[0] * 24), round(uv[1] * 24)), (centre[c], n, uv))
+                             for c, (_, n, uv) in zip(cubes, corners)])
         if kept:
-            out.append((key, color, kept))
+            out.append((key, color, stripped(kept)))
     return out
 
 
@@ -148,12 +199,18 @@ def halve(image, width, height):
     return bytes(out)
 
 
-def texture(width, height, data, offset):
-    image = mesh.cmpr(data, offset, width, height)
+def texture(width, height, data, offset, fmt=14):
+    image = (mesh.rgba8 if fmt == 6 else mesh.cmpr)(data, offset, width, height)
+    clear = mesh.alpha(data, offset, width, height) if fmt == 14 else b""
+    if clear.count(0) * 100 <= len(clear):  # hardly any: opaque
+        clear = None
     while max(width, height) > MAX_SIDE and min(width, height) > 8:
         image = halve(image, width, height)
+        if clear:  # the mask is halved as a grey picture, then cut in the middle
+            grey = halve(bytes(v for a in clear for v in (a, a, a)), width, height)
+            clear = bytes(255 if a >= 128 else 0 for a in grey[::3])
         width, height = width // 2, height // 2
-    return pack.texel_data(width, height, image)
+    return pack.texel_data(width, height, image, clear)
 
 
 def rules(data, at, end):
@@ -308,8 +365,9 @@ def build(shared, phase, spare):
     for batches in models:
         body.append(struct.pack("<I", len(batches)))
         for key, color, strips in batches:
-            body.append(struct.pack("<iI", -1 if key is None else order[key], sum(map(len, strips))))
-            body += [struct.pack("<5f2I", *p, *uv, pack.shade(n, color), i == len(s) - 1)
+            wing = sum(color[3:] if isinstance(color, tuple) else ()) << 30  # the top bits of the count
+            body.append(struct.pack("<iI", -1 if key is None else order[key], sum(map(len, strips)) | wing))
+            body += [struct.pack("<5f2I", *p, *uv, pack.shade(n, color[:3]), i == len(s) - 1)
                      for s in strips for i, (p, n, uv) in enumerate(s)]
     width, depth, x, z, cell, tiles = grid(phase, sections[None])
     body.append(tiles + bytes(-len(tiles) % 4))

@@ -94,8 +94,24 @@ def sections(data):
     return out
 
 
+def rgba8(data, offset, width, height):
+    """RGB bytes of a GX RGBA8 image: 4x4 tiles of 64 bytes, 16 (alpha, red) pairs then 16 (green, blue) pairs."""
+    out = bytearray(width * height * 3)
+    for ty in range(0, height, 4):
+        for tx in range(0, width, 4):
+            tile = offset + 64 * ((ty // 4) * ((width + 3) // 4) + tx // 4)
+            for i in range(16):
+                x, y = tx + i % 4, ty + i // 4
+                if x < width and y < height:
+                    at = 3 * (y * width + x)
+                    out[at] = data[tile + 2 * i + 1]
+                    out[at + 1] = data[tile + 32 + 2 * i]
+                    out[at + 2] = data[tile + 32 + 2 * i + 1]
+    return bytes(out)
+
+
 def cmpr(data, offset, width, height):
-    """RGB bytes of a GX CMPR image: 8x8 tiles of four DXT1 blocks. Alpha is dropped."""
+    """RGB bytes of a GX CMPR image: 8x8 tiles of four DXT1 blocks. Alpha is dropped: see alpha()."""
     def rgb(c):
         return ((c >> 11) * 255 // 31, (c >> 5 & 63) * 255 // 63, (c & 31) * 255 // 31)
 
@@ -117,6 +133,22 @@ def cmpr(data, offset, width, height):
                     if x < width and y < height:
                         at = 3 * (y * width + x)
                         out[at:at + 3] = bytes(pal[bits >> (30 - 2 * i) & 3])
+    return bytes(out)
+
+
+def alpha(data, offset, width, height):
+    """One byte per texel, 0 where a GX CMPR image is clear."""
+    out = bytearray(b"\xff" * (width * height))
+    for ty in range(0, height, 8):
+        for tx in range(0, width, 8):
+            for bx, by in ((0, 0), (4, 0), (0, 4), (4, 4)):
+                c0, c1, bits = struct.unpack_from(">HHI", data, offset)
+                offset += 8
+                if c0 <= c1 and bits:
+                    for i in range(16):
+                        x, y = tx + bx + (i & 3), ty + by + (i >> 2)
+                        if x < width and y < height and bits >> (30 - 2 * i) & 3 == 3:
+                            out[y * width + x] = 0
     return bytes(out)
 
 
@@ -162,7 +194,7 @@ def chain(data, base, ptr):
         ptr = struct.unpack_from(">I", data, at)[0]
 
 
-def walk(data, base):
+def walk(data, base, bones=False):
     """[(mesh record, format words, material)] of the geometry chunk at base.
 
     base +4 and +8: group lists. Group: next, sections, u32 format count, format
@@ -180,7 +212,8 @@ def walk(data, base):
                 material = struct.unpack_from(">H", data, section + 4)[0]
                 for node in chain(data, base, word(section + 8)):
                     if word(node + 4):
-                        out.append((base + word(node + 4), formats, material))
+                        bone = (struct.unpack_from(">H", data, node + 8)[0],) if bones else ()
+                        out.append((base + word(node + 4), formats, material) + bone)
     return out
 
 

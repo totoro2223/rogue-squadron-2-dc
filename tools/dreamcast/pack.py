@@ -42,12 +42,19 @@ def rgb565(image):
 VQ_FROM = 16  # the textures at least this wide (both ways) are VQ: an eighth of the size
 
 
-def texel_data(width, height, image):
+def texel_data(width, height, image, clear=None):
     """u16 width (with vq.FLAG when VQ), u16 height, then the texels: RGB565 twiddled by the loader,
-    or the codebook and indices of a VQ texture (made square)."""
+    or the codebook and indices of a VQ texture (made square). With a `clear` mask (0 or 255 per texel)
+    the texels are ARGB1555 and the width carries vq.PUNCH."""
+    punch = vq.PUNCH if clear else 0
     if min(width, height) >= VQ_FROM:
-        side, data = vq.encode(width, height, image)
-        return struct.pack("<2H", side | vq.FLAG | vq.MIPS, side) + data
+        side, data = vq.encode(width, height, image, clear)
+        return struct.pack("<2H", side | vq.FLAG | vq.MIPS | punch, side) + data
+    if clear:
+        texels = struct.pack("<%dH" % (width * height), *(
+            (0x8000 if clear[i] else 0) | image[3 * i] >> 3 << 10 | image[3 * i + 1] >> 3 << 5 | image[3 * i + 2] >> 3
+            for i in range(width * height)))
+        return struct.pack("<2H", width | punch, height) + texels
     return struct.pack("<2H", width, height) + rgb565(image)
 
 
